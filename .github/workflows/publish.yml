@@ -1,0 +1,38 @@
+name: Publish to npm
+
+# 发布走 npm Trusted Publishing（GitHub Actions OIDC）：
+# 不需要 npm token，也不需要 2FA 验证码；npm CLI 会自动用 id-token 换短期凭据，
+# 并为公开仓库自动生成 provenance 证明。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # 必需：允许 GitHub Actions 生成 OIDC token（npm 用它换发布凭据）
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Show npm version
+        run: npm --version
+
+      - name: Test
+        run: npm test
+
+      - name: Publish (trusted publishing)
+        run: npm publish

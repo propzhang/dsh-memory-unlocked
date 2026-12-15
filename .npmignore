@@ -1,5 +1,6 @@
 # Belt and braces only: package.json already declares a "files" allowlist
-# ("lib", "cordis.patch.yml", "NOTICE", "LICENSE.zh"), and that allowlist takes
+# ("lib", "assets", "cordis.patch.yml", "NOTICE", "LICENSE", "LICENSE.zh", "README.md", "package.json"),
+# and that allowlist takes
 # precedence over ignore files. This file exists so the published tarball stays
 # minimal even if the allowlist is ever removed and packing falls back to
 # ignore-file rules.

@@ -27,7 +27,7 @@ DSH 会自动压缩长会话，被压缩掉的内容就从模型上下文里消�
 
 ### 快速开始
 
-要求：一个带 `ctx.sessionQuery` 的 DSH profile（自带的 `dsh-base` 就够），Node.js 18+。
+要求：一个带 `ctx.sessionQuery` 的 DSH profile（自带的 `dsh-base` 就够；支持的 DSH 版本见[兼容性与验证](#兼容性与验证)），Node.js 18+（当前在 Node 24 上开发与测试）。
 
 已发布到 npm。可以从 DSH 插件市场安装（收录后），或用 DSH 官方插件管理按包名 `dsh-memory-unlocked` 安装；也可以从本仓库安装：
 
@@ -61,14 +61,16 @@ Memory unlocked 上次那个部署脚本放哪了？
 - **索引路径**：使用宿主全文索引的相关性顺序（当前实现为「命中查询词项更多 → 文档更短 → 时间更新」），不是全局按时间倒序；每个会话返回最佳命中。
 - **扫描兜底**：先检查当前会话，其余会话按创建时间从新到旧扩张，每个会话取最近一条命中；已检查会话中的命中按时间倒序输出，凑够 `limit` 即停。未检查的候选不参与排序，因此不是全工作区的相关性排名或全量时间排名。
 
-摘要先对完整事件文本脱敏，再优先围绕关键词截取最多 240 个 UTF-16 码元，并避免切断代理对；清洗后找不到关键词时取开头。索引给出的短片段可能已失去密钥周围的判定信息，因此插件会按命中 `seq` 补取完整语义文本，只接受 `sessionId` 与 `seq` 都严格匹配的事件；补取失败或未能在预算内启动时，保留定位并明确「摘要省略」，不直接输出原始索引片段。可用 `recall_expand` 继续尝试展开，展开仍受脱敏与预算约束。
+摘要先对完整事件文本脱敏，再优先围绕关键词截取最多 240 个 UTF-16 码元，并避免切断代理对；清洗后找不到关键词时取开头。索引给出的短片段可能已失去密钥周围的判定信息，因此插件会按命中 `seq` 补取完整语义文本，只接受 `sessionId` 与 `seq` 都严格匹配的事件；补取失败、未能在预算内启动，或补读结果无法核对为完整事件时，**丢弃该索引命中**（必要时回退扫描）。不会把未经核对的索引片段或「摘要省略」的定位当作命中返回。可用 `recall_expand` 继续尝试展开，展开仍受脱敏与预算约束。
+
+插件自己的完整回顾产物不会再被搜出来：骨架与检索会排除旧 `[历史回顾]` 注入块、历史 `recall_history` / `recall_expand` 的 `tool/result` 输出，以及任意位置嵌入的**完整**旧块（`[历史回顾]` + 成对 `<<<RECALL:token>>>` / `<<<END:token>>>`，覆盖 PTC 外层结果、工具输出、助手复述与写文件内容）。`tool/call` 首行工具名为 `recall_history` / `recall_expand`，或 `run_code` 工具块（`assistant/message` 中需有独立的 `run_code` 工具块行）的代码里出现这两个工具引用时，其调用记录也会被排除；`write` / `apply_patch` / 报告正文同时提到 `run_code` 与 `recall_history(…)` 不会误排。索引命中必须补读到完整语义事件并通过核对才会返回；无法核对的索引命中直接丢弃并回退扫描。仅引用 `[历史回顾]` 文字或半个 token 的文本会保留。
 
 #### `recall_expand`：把原文拿回来
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
 | `seq` | integer | 否 | — | `recall_history` 给的位置；不给就返回被压缩掉的部分 |
-| `sessionId` | string | 否 | 当前会话 | 一般不用给；给了必须落在当前工作区内 |
+| `sessionId` | string | 否 | 当前会话 | 一般不用给；给了必须落在当前工作区内，同工作区的子代理会话也可以展开 |
 | `before` / `after` | integer | 否 | `3` / `3` | 前后各取几条，最多 50 |
 
 #### `/recall`：给人用的
@@ -81,7 +83,7 @@ Memory unlocked 上次那个部署脚本放哪了？
 
 #### 自动触发
 
-消息里出现下面任意一个词，这一轮会自动回顾：
+消息里出现下面任意一个词，并且这条消息来自人类（`source.kind === "user"`），这一轮会自动回顾：
 
 | 触发词 | 匹配 |
 | --- | --- |
@@ -89,9 +91,21 @@ Memory unlocked 上次那个部署脚本放哪了？
 | `大记忆恢复术` | 精确匹配 |
 | `DJYHFS` | 精确匹配 |
 
+三个触发词在正则匹配时均按 ASCII 不区分大小写处理（中文文本不受影响）。
+
+自动回顾只检查 `source.kind === "user"` 的消息。这是宿主对真人输入的约定，覆盖 Web、Desktop、Headless、SDK、ACP 和命令附件；`agent-message` / Team 消息、`goal`、`schedule`、`user-approval`、`skill` 等非人类消息，以及 `user-question-reply`（真人回答，但 source 不是 `user`）即使含触发词也不会触发。`source.kind === "user"` 是宿主约定，不是「由人类键入」的密码学证明：当前未挂载的 `timeline` 等插件也可能用 `user` kind 写机器通知（属于[已知限制](#已知限制)）。`source` 缺失或畸形的消息一律按非人类处理（真实 `UserMessage` 总是带 `source`）。
+
+旧 0.2.x 子代理任务书的兜底：在 `origin === "subagent"` 的会话里，若一条 `source.kind === "user"` 的消息没有非空 `rpcId`，就按旧式子代理任务书处理、不触发自动回顾（启发式；带 `rpcId` 的人类输入仍触发，普通会话不受影响）。当前 DSH 的 `/plan <message>`（`agent.steer`）以及 SDK/ACP/Headless 输入也可能不带 `rpcId`；若在 `origin === "subagent"` 会话里使用这些路径，代价只是不自动触发，不会放宽来源判断。
+
 触发词后面的文字当关键词，只取**第一行 / 第一句**——所以不小心粘一大段文档，也不会把整段都当成查询。没有关键词就给被压缩掉的部分。
 
 同一轮最多注入一次。自动回顾把宿主取消信号与 8 秒等待计时器关联：取消或超时时跳过注入，并停止后续读取；结束时清理计时器和监听器。计时器不能抢占同步计算，也不能硬取消已在飞的 `filterEvents` 读取，因此这不是严格的 8 秒总耗时上限，也不是工具调用的统一超时承诺。
+
+#### 自动回顾注入的形态
+
+自动回顾以一条消息注入：模型看到的 `role` 仍是 `user`，但 `source` 是插件自有 kind `{ kind: "memory-unlocked", form: "recall" }`（不占用宿主内建 kind）。Chat UI 把它显示为上下文注入（context injection）——标签为 `memory-unlocked`，正文按不透明（opaque）内容展示——不是人类消息气泡，也不会渲染成 recall 卡片。`goal` 投影、`auto-review` 等按 `source` 判断来源的消费方不再把它当作人类指令或授权依据。
+
+0.1.2 及更早版本写入旧日志的 `[历史回顾]` 注入块，其 `source` 仍是 `user`，无法追溯修改；本版起的新注入块使用上述 source。已启用 `auto-review` 的 profile 仍可能把旧块当作 `user-instruction`，需要重开或清理旧会话才能消除（见[已知限制](#已知限制)）。
 
 ### 它解决什么问题
 
@@ -118,9 +132,10 @@ Memory unlocked 上次那个部署脚本放哪了？
 召回只发生在**当前工作区**：
 
 - 插件只选择、补读并返回这个工作区的会话；不会向调用方开放其它工作区的结果。官方全文索引在执行范围过滤前，可能协调整个宿主语料的索引状态；这不等于宿主底层从未访问其它工作区。
+- 工作区检索排除其它子代理（subagent）会话，但当前会话始终保留（即使它本身是子代理会话）；`recall_expand` 允许按 `sessionId` 展开同工作区的子代理会话。
 - 拿不到工作目录就收窄到当前会话；拿不到会话 id 就直接失败，绝不退到更大的范围。
 - `recall_history` 没有 `scope` / `sessionIds` 参数，硬塞也会被忽略。
-- 展开会话时必须落在当前工作区内，否则报错，而且不会透露那个会话的任何信息。
+- 展开会话时必须落在当前工作区内，否则报错，而且不会透露那个会话的任何信息。展开还会校验宿主返回的事件窗口与请求一致：会话 id、起止 `seq`、目标 `seq` 在窗口内且事件 `seq` 不越界；不一致就拒绝读取内容。
 
 历史文本按**不可信输入**处理，先在完整源字段上净化，再通过统一的 `publish()` 出口发布：
 
@@ -144,25 +159,46 @@ filterEvents(sessionId, [{ kind: "surface", values: ["current", "shadowed", "log
 
 `shadowed` 就是「被压缩替换掉、但还在日志里」的那些事件。
 
-没给关键词时，插件尽量把整个区间折成一份**骨架**：完整事件先脱敏，再每条一行；用户消息保留 80 字，工具调用写成「名字 + 目标 + 结果摘要」，助手消息取第一行。超预算就按用户消息折叠；再不行只留用户消息、均匀抽样。首/末用户消息会尽量作为锚点：只有**整段候选都被处理**时才写「区间首/末条」；触到条数/字符上限或取消时只写「本次已展开的首/末条」—— 末尾窗口仍受源字符上限约束，不保证末条一定进来。想看更多，用 `seq` 调 `recall_expand`；展开并不绕过脱敏或字符预算。
+没给关键词时，插件尽量把整个区间折成一份**骨架**：完整事件先脱敏，再每条一行；只列用户消息与助手消息——用户消息保留 80 字，助手消息取第一行；纯工具调用的助手事件（宿主抽取后只剩 `<toolName>\n<arguments JSON>`）会被跳过，不会显示成 `助手:<toolName>`。超预算就折叠为只列用户消息；再不行只留用户消息、等距抽样。首/末用户消息会尽量作为锚点：只有**整段候选都被处理**时才写「区间首/末条」；触到条数/字符上限或取消时只写「本次已展开的首/末条」—— 末尾窗口仍受源字符上限约束，不保证末条一定进来。压缩骨架不含工具调用、工具结果与宿主注入（DSH 的 surface 模型里 `tool/call` 不在可成为表层事件的类型中，恒为 `log-only`，不会进入 `shadowed`）。想看工具调用/结果或更多原文，用 `seq` 调 `recall_expand`；展开并不绕过脱敏或字符预算。
 
-骨架里会过滤掉宿主自己注入的消息（`role: "user"` 不等于人说的），比如压缩提示、后台任务通知、goal 轮次、团队消息等。
+骨架里会过滤掉宿主自己注入的消息（`role: "user"` 不等于人说的），比如审批/模型/目录切换、压缩提示、后台任务通知、goal 轮次、团队消息、旧版 `[历史回顾]` 块等；识别规则与覆盖范围见下文。
+
+插件自己的回顾产物同样不会进入骨架或检索命中：旧 `[历史回顾]` 块、历史 `recall_history` / `recall_expand` 工具输出、内嵌完整旧块以及 `tool/call` / `assistant/message` 自调用记录（含 PTC `run_code` 外层调用中的 recall 工具引用）都会被排除，识别细则见上面 `recall_history` 一节。
+
+噪声识别只能看文本：`filterEvents` 返回的 `SessionEventSearchDocument` 不含 `source`，所以骨架与检索判断一条 `user/message` 是不是宿主注入时只能依赖文本规则；触发与注入路径有完整 `source`，按 `source.kind` 判断。规则逐类对照宿主源码，并配有真实样例与近义人类反例测试，当前覆盖：
+
+- **审批、模型与工作目录**：`user-approval`、`model-selection`（`[model changed: …]`）、working-directory 变更与不可用恢复提示；
+- **定时与自动续跑**：`schedule`（`[schedule reminder]` / `[schedule change]`）、`session-auto-resume`；
+- **界面与交互**：`action-cards` 状态、`repeat-tool-reminder`（重复工具调用提醒及软提醒）、`plan-mode` 切换、`skill_content` 技能注入、`## Referenced sessions` / `## Referenced plugins` 快照；
+- **目标与团队**：`goal` 轮次与收尾（`<goal_round>` / `<goal_complete>` / `<goal_blocked>`）、`Agent <name> sent a message:` / `Agent <name> finished and will do no further work`、`Team message`、`session_send_message`；
+- **后台任务与宿主运行器**：`tool-jobs` 后台任务通知（含截断与恢复形态）、Cordis host runner 的 run/update/结果/拒绝/移除/停止等形态、CUA 持有/释放输入提示；
+- **上下文与回顾**：`<system-reminder>`（time-context、runtime-context、skill-catalog）、compaction 检查点、background subagent、opt-in `tmux-context` 位置提示、`/goal` 附件固定提示、旧版 `[历史回顾]` 注入块（`[历史回顾]` + 12 位 `<<<RECALL:…>>>` token）。
+
+`user-question-reply` 的作答 JSON 是真人内容，会保留显示，但 source 不是 `user`，不触发自动回顾。残余误杀、旧任务书与未覆盖格式见[已知限制](#已知限制)。
 
 关键词检索仍然是「索引优先、扫描兜底」。索引命中补读最多 4 路并发，8 秒后不再启动新补读；扫描也有候选数与启动时间预算。按 `seq` 过滤虽然只返回选中事件的语义文本，宿主仍可能读取并重放整条会话，所以这是隐私保护换来的额外读取成本，不是恒定时间查询。`filterEvents` 不接收取消信号：插件可在等待返回后检查取消、停止后续工作，但无法硬中断已经开始的读取。
 
-一次调用有一份**共享预算**，检索、骨架渲染、展开、发布都受它约束：工具 20 秒，自动回顾 8 秒。时间之外还有**确定性上界**——骨架最多处理 5000 条候选事件的**前缀**、150 万源字符（触界后**尽力**补读区间末尾 64 条，总处理量可到 5064 条；这个尾窗仍受源字符上限约束，前缀把额度用尽时一条也补不进来），展开最多 40 万源字符。为什么不能只靠时间：一次脱敏、一次宿主日志重放都不可中断，只限时间的话单篇超大文档就能吃掉整份预算。触界时正文会写明「只展开了 N/M 条」及原因；超界的条目整条跳过，不会留下未扫描的半截文本。结果产出后预算即封存，遗留任务不能再补发布或改动脱敏统计。这里的上界按**被准入渲染的条数/字符**计；骨架规划阶段仍会同步 `filter` / `sort` / 工具配对调用方传入的事件数组（只读元数据与长度，成本随事件数增长），同步导出（`renderCompactedBody` / `renderExpandBody`）也只执行这些确定性上限、没有 deadline/取消/让出 —— 因此不宣称「所有代码路径的硬上限」；生产路径走异步入口并共享预算。
+一次调用有一份**共享预算**，检索、骨架渲染、展开、发布都受它约束：工具 20 秒，自动回顾 8 秒。时间之外还有**确定性上界**——骨架最多处理 5000 条候选事件的**前缀**、150 万源字符（触界后**尽力**补读区间末尾 64 条，总处理量可到 5064 条；这个尾窗仍受源字符上限约束，前缀把额度用尽时一条也补不进来），展开最多 40 万源字符。为什么不能只靠时间：一次脱敏、一次宿主日志重放都不可中断，只限时间的话单篇超大文档就能吃掉整份预算。触界时正文会写明「只展开了 N/M 条」及原因；超界的条目整条跳过，不会留下未扫描的半截文本。结果产出后预算即封存，遗留任务不能再补发布或改动脱敏统计。这里的上界按**被准入渲染的条数/字符**计；骨架规划阶段仍会同步 `filter` / `sort` 调用方传入的事件数组（只读元数据与长度，成本随事件数增长），同步导出（`renderCompactedBody` / `renderExpandBody`）也只执行这些确定性上限、没有 deadline/取消/让出 —— 因此不宣称「所有代码路径的硬上限」；生产路径走异步入口并共享预算。
 
 ### 已知限制
 
+- **噪声识别依赖文本**：`SessionEventSearchDocument` 不暴露 `source`，骨架与检索只能按文本规则识别宿主注入；已按宿主源码覆盖上述格式，但新宿主格式或旧日志中的非标准形态仍可能漏判或误判。
+- **旧 0.2.x 子代理任务书**：`origin: "subagent"` 会话中 `source.kind === "user"` 且无非空 `rpcId` 的消息不触发自动回顾（启发式），但在压缩骨架里多数仍显示为「用户」行；旧事件无法追溯修改。当前 DSH 的 `/plan <message>`（`agent.steer`）以及 SDK/ACP/Headless 输入也可能不带 `rpcId`；若在 `origin: "subagent"` 会话里使用这些路径，同样不会自动触发（代价是不触发，不会放宽来源判断）。
+- **工作区按会话创建目录**：范围以 `header.cwd`（会话创建时的规范目录）为准；会话中途 `workspace-root/change` 改变当前目录不会改变归属，重开新会话后才会按新目录归组。
+- **残余误杀**：以 `Current runtime context:`、`The following information describes your current session` 或 `Current DSH file policy` 开头的真人文本仍会被旧前缀规则过滤（保留旧日志兼容）；同时出现 `DSH file policy` 与 `contextWindow`、或 `spawn_teammate` 与 `team_task_` 的真人文本仍会被特征词组合过滤。仿宿主格式的真人文本（如 `Team message from my colleague:`、`Agent X sent a message: …`、`The user removed Cordis plugin …`、完整粘贴的 `<skill_content>…</skill_content>`）也可能被相应结构化规则过滤。移除了 `You are `、`Agent Teams` 等宽前缀后，`You are right…`、`Agent Teams is a feature…`、`Background job details:…`、`Team message format:…` 等真人文本不再被误杀。
+- **PTC `ptc-mode` 延迟结果**：PTC `run_code` 外层调用本插件的自命中已过滤（含引号/可选链/别名引用，按独立 `run_code` 工具块判定；`write` / `apply_patch` / 报告正文同时提到 `run_code` 与 `recall_history` 不误排）；但 `ptc-mode` 产生的延迟工具结果（`source.kind` 为 `ptc-mode`，文本无固定前缀）无法按文本过滤，可能进入骨架或检索命中。PTC preset 是可选配置（如 `dsh-web-app` 自带 `presets/ptc.patch.yml`）。
+- **`timeline` 机器通知**：当前 profile 未挂载 `timeline`；它可能以 `source.kind === "user"` 写机器通知（如任务树更新），这类消息会被自动回顾当作人类消息触发，并在骨架中显示为「用户」。已对 `Timeline priority update: p0 changed.`、`Continue task tree "…"`、`User removed task tree "…"` 等已知文本形态做 best-effort 过滤，但通用 `source=user` 通知无法靠文本规则可靠区分。
+- **旧 `[历史回顾]` 块无法追溯修改**：0.1.2 及更早版本写入的回顾块 `source.kind === "user"`；本版在骨架与检索中排除它们，但按 `source` 判断的消费方（如 `auto-review`）仍可能把旧块当作 `user-instruction`，需要重开或清理旧会话。检索只排除**完整**旧块（`[历史回顾]` + 成对 token）；仅引用 `[历史回顾]` 文字、半个 token，或因截断缺少成对 `<<<END:token>>>` 的旧块片段，会作为普通历史保留。
 - **全文索引可能没开**：这时退回扫描当前工作区的日志，大历史是秒级；未检查全部候选或预算用尽时会明确说明，不能把部分结果解释成「历史里没有」。
-- **索引摘要需要额外读取**：完整文本补取失败时只显示定位和省略提示，不回退到可能泄露半截凭据的索引片段。
+- **无法核对的索引命中会被丢弃**：完整文本补取失败、补读不到对应 `seq` 或无法核对为完整事件时，不返回该索引命中（必要时回退扫描），也不回退到可能泄露半截凭据的索引片段。
 - **预算不是硬抢占**：预算只让插件**少启动**后续工作（会话、补读、骨架条目、展开条目），不中断已经在飞的宿主读取；一次 `filterEvents` / `readEvent` 仍可能比预算长，单个超大字段的脱敏也按整段处理（超 100 万字符整段遮挡）。因此不承诺「所有调用都在 N 秒内结束」，也刻意不把墙钟阈值写成 CI 断言。
-- **确定性上界 ≠ 全路径硬上限**：异步骨架/展开渲染分别每 16/8 条让出并检查预算，但 `filter` / `sort` / 工具配对等**全量元数据遍历仍同步执行**，成本随宿主已返回的事件数增长，不计入 150 万源字符额度；同步导出只保留确定性条数/字符上限，不接 deadline、取消或让出。这里没有「所有路径的 CPU/内存硬上限」承诺。
+- **确定性上界 ≠ 全路径硬上限**：异步骨架/展开渲染分别每 16/8 条让出并检查预算，但 `filter` / `sort` 等**全量元数据遍历仍同步执行**，成本随宿主已返回的事件数增长，不计入 150 万源字符额度；同步导出只保留确定性条数/字符上限，不接 deadline、取消或让出。这里没有「所有路径的 CPU/内存硬上限」承诺。
 - **只管当前工作区**：查不了别的目录，这是设计取舍。
 - **离开 DSH 用不了**：没有独立模式，也不直接读会话文件。
-- 展开窗口最多前后 50 条，超了会被夹住并说明；展开仍可能因输出预算或超大字段保护而省略内容。
+- 展开窗口最多前后 50 条；`before` / `after` 超过 50 的参数会直接报 `INVALID_ARGUMENT`（内部 `expandAt` 的 clamp 标记仅直接调用路径可见），展开仍可能因输出预算或超大字段保护而省略内容。
 - 脱敏按形态匹配，可能漏报或误报；输出不是匿名化后的可公开数据。URL 路径/查询的高熵候选只检查协议头之后最多 160 字符，窗口外不足 32 字符的未知裸串可能漏过；此限制不适用于上面的完整 `user:password@host` 密码规则。
 - 超长保护也适用于拼接后的正文：多条较大事件合并超限时，可能整段遮挡，连定位行也不保留。`truncated` 仅表示输出预算截断；安全遮挡以文本提示和脱敏计数说明。
+- **宿主内部读取接口不是承诺**：插件通过 `ctx.sessionQuery` 的检索/读取接口工作；内部保留的 `readSurface` 辅助路径不属于 README 的兼容性承诺，生产路径不依赖它。
 
 ### 开发
 
@@ -171,7 +207,7 @@ filterEvents(sessionId, [{ kind: "surface", values: ["current", "shadowed", "log
 node --test
 ```
 
-Node 18+、ESM、无依赖、无构建。测试用 `node:test`；别写成 `node --test test/`，Node 24 上会报 `Cannot find module`。
+ESM、无依赖、无构建；语法面向 Node 18+，验证与 CI 使用 Node 24。测试用 `node:test`；别写成 `node --test test/`，Node 24 上会报 `Cannot find module`。
 
 代码都在 [`lib/`](<lib/>)：
 
@@ -187,8 +223,12 @@ Node 18+、ESM、无依赖、无构建。测试用 `node:test`；别写成 `node
 
 ### 兼容性与验证
 
-- 在 DSH Desktop（`@deepseek-ai/*` 0.2.x 系列）与 Node 24 上开发并验证；插件零运行时依赖，Node 18+ 可运行。
-- `node --test` 覆盖参数校验、范围隔离、脱敏、预算与取消、工具接线；[合成基准](<bench/README.md>)只测插件在假内存服务上的 CPU 与调度，不代表宿主日志 I/O 或 FTS 性能。
+- **DSH 版本**：`>=0.2.1-rc.1 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0`（0.2.1-rc.1 起的 0.2.x，以及 0.3.0-rc.2 起的 0.3.x）。`0.3.0-rc.1` 及更早的 0.3.0 预发布、0.4.x（含 0.4.0 预发布）不在支持范围。
+- **适配目标 / 验证基线**：DSH 0.3.0-rc.2（Desktop），Node 24.22.3。0.2.x 沿用 0.1.2 的既有支持；0.2.x 在 0.1.3 上仅做源码/旧包核对，未在 0.2.x 真机验证；0.2.3-alpha 为 best-effort 保留、未单独实测，0.2.1 未逐版本实测。
+- **0.3.0-rc.2 的验证方法与脚本**：位于开发工作区的 `validation/memory-unlocked-0.3.0/`（本机脚本，不随包发布，也不在仓库中）：`validate-host-contracts.mjs`（版本矩阵、工具/消息/注入契约、UI 与 goal 语义）、`replay-real-logs.mjs`（真实日志噪声漏判/误杀统计）、`isolated-mount.mjs`（真实 ToolsService、CommandRuntime 与 pre-step 的隔离挂载）；另有 `run-all.ps1` 与 `README.md` 说明运行方式。`node --test` 当前全部通过（Node 24.22.3）；外部验证脚本已在 0.3.0-rc.2 上运行通过（3/3 PASS，某次运行快照；见 `validation/memory-unlocked-0.3.0/README.md`；代码如有改动需重跑）；重启后的 DSH Desktop 真机验收尚未完成。
+- **Node**：开发与测试使用 Node 24.22.3；发布 CI（ubuntu-latest）使用 Node 24 运行 `npm test`。插件零运行时依赖、无构建；源码按 Node 18+ 语法编写（`engines.node: ">=18"`），但 Node 18+ 未在 CI 中验证。
+- **工具宿主标记与读取接口**：`recall_history` / `recall_expand` 声明 `host: "independent"`，读取宿主侧 `sessionQuery`、不依赖执行主机，为未来启用 exec-host 的会话做准备；旧宿主忽略该字段，当前 profile 未启用 exec-host，未做真机验证。`readSurface` 属内部辅助路径，生产路径不使用，也不在 README 的兼容承诺内。
+- `node --test` 覆盖参数校验、范围隔离、脱敏、预算与取消、触发来源、注入 source、噪声过滤与旧块排除、工具接线；[合成基准](<bench/README.md>)只测插件在假内存服务上的 CPU 与调度，不代表宿主日志 I/O 或 FTS 性能。
 - 未在真实会话历史上验收吞吐或检索质量；更换 DSH 版本或索引配置后请重新验证。
 
 ```sh
@@ -227,7 +267,7 @@ Zero dependencies. Package `dsh-memory-unlocked`, plugin id `memory-unlocked`.
 
 ### Quick start
 
-Requirements: a DSH profile with `ctx.sessionQuery` (the shipped `dsh-base` is enough), Node.js 18+.
+Requirements: a DSH profile with `ctx.sessionQuery` (the shipped `dsh-base` is enough; see [Compatibility and validation](#compatibility-and-validation) for supported DSH versions), Node.js 18+ (currently developed and tested on Node 24).
 
 The package is published on npm. Install it from the DSH plugin market (once listed), with DSH's official plugin manager by package name `dsh-memory-unlocked`, or from this repository:
 
@@ -261,14 +301,16 @@ Ordering depends on the retrieval path, which is reported in the output:
 - **Index path:** follows the host's full-text relevance order (currently more matched query terms, then shorter documents, then newer time), not a global newest-first order. Each session contributes its best match.
 - **Scan fallback:** checks the current session first, then other sessions from newest to oldest by creation time, taking the latest matching event in each. Hits from inspected sessions are returned newest-first, and scanning stops when `limit` is met. Uninspected candidates never enter the ranking, so this is neither a workspace-wide relevance ranking nor an exhaustive time ranking.
 
-Snippets are drawn around the query only after the complete event text has been redacted, with a maximum of 240 UTF-16 code units and without splitting surrogate pairs. If the query cannot be located in the sanitized text, the snippet starts at the beginning. An index snippet may have already lost the surrounding context needed to recognize a secret, so the plugin retrieves the complete semantic text by the hit's `seq` and accepts only an exact `sessionId` and `seq` match. If that read fails or cannot start within budget, it keeps the location and explicitly omits the snippet instead of publishing the raw index fragment. You can still try `recall_expand`; expansion remains subject to redaction and output limits.
+Snippets are drawn around the query only after the complete event text has been redacted, with a maximum of 240 UTF-16 code units and without splitting surrogate pairs. If the query cannot be located in the sanitized text, the snippet starts at the beginning. An index snippet may have already lost the surrounding context needed to recognize a secret, so the plugin retrieves the complete semantic text by the hit's `seq` and accepts only an exact `sessionId` and `seq` match. If that read fails, cannot start within budget, or cannot be verified as the complete event, the index hit is **dropped** (falling back to scanning where needed); an unverified index fragment or omission-only location is never returned as a hit. You can still try `recall_expand`; expansion remains subject to redaction and output limits.
+
+The plugin's own complete recall artifacts are never returned as hits: the skeleton and retrieval exclude legacy `[历史回顾]` blocks, past `recall_history` / `recall_expand` `tool/result` outputs, and complete legacy blocks embedded anywhere (`[历史回顾]` plus the matching pair `<<<RECALL:token>>>` / `<<<END:token>>>`, covering PTC outer results, tool output, assistant restatements and file-write content). Records whose `tool/call` first line is `recall_history` / `recall_expand`, or whose `run_code` tool block (an independent `run_code` tool-block line in `assistant/message`) references either tool, are also excluded; `write` / `apply_patch` / report prose mentioning both `run_code` and `recall_history(…)` is not filtered. Every index hit must hydrate to the complete semantic event and pass verification; unverifiable index hits are dropped and scanning takes over. Text that only mentions `[历史回顾]` or half a token is kept.
 
 #### `recall_expand` — get the original text
 
 | Parameter | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `seq` | integer | no | — | The position reported by `recall_history`; omit it to get the compaction-removed part |
-| `sessionId` | string | no | current session | Usually unnecessary; if given it must fall inside the current workspace |
+| `sessionId` | string | no | current session | Usually unnecessary; if given it must fall inside the current workspace; same-workspace subagent sessions may also be expanded |
 | `before` / `after` | integer | no | `3` / `3` | Events to take before / after, up to 50 each |
 
 #### `/recall` — for humans
@@ -281,17 +323,29 @@ Same as `recall_history`. With no keyword it returns a usage error instead of pr
 
 #### Automatic recall
 
-If a message contains any of the following, the plugin recalls automatically for that turn:
+If a message contains any of the following and it comes from a human (`source.kind === "user"`), the plugin recalls automatically for that turn:
 
 | Phrase | Matching |
 | --- | --- |
 | `Memory unlocked` | case-insensitive |
 | `大记忆恢复术` | literal |
-| `DJYHFS` | literal |
+| `DJYHFS` | literally, ASCII case-insensitive |
+
+All three triggers are matched ASCII case-insensitively; Chinese text is unaffected.
+
+Automatic recall only checks messages with `source.kind === "user"`. That is the host's convention for human input and covers Web, Desktop, Headless, SDK, ACP and command attachments; non-human messages such as `agent-message` / Team messages, `goal`, `schedule`, `user-approval` and `skill`, as well as `user-question-reply` (a human answer whose source is not `user`), do not trigger even if they contain a trigger phrase. `source.kind === "user"` is a host convention, not cryptographic proof that a human typed the text: the currently unmounted `timeline` and similar plugins can also write machine notices with `user` kind (see [Known limitations](#known-limitations)). A message with a missing or malformed `source` is treated as non-human (real `UserMessage`s always carry a `source`).
+
+Legacy 0.2.x subagent task prompts: in a session with `origin === "subagent"`, a message with `source.kind === "user"` and no non-empty `rpcId` is treated as an old-style subagent task prompt and does not trigger automatic recall (a heuristic; human input carrying `rpcId` still triggers, and ordinary sessions are unaffected). Current DSH `/plan <message>` (`agent.steer`) as well as SDK/ACP/Headless input can also lack `rpcId`; if used inside an `origin: "subagent"` session, the only cost is that automatic recall does not trigger — the source check is never relaxed.
 
 Text after the phrase becomes the keyword, and only the **first line / first sentence** is used — so pasting a long document by accident won't turn all of it into a query. With no keyword you get the compaction-removed content.
 
 At most one injection per turn. Automatic recall combines the host's cancellation signal with an 8-second wait timer: cancellation or timeout skips injection and stops subsequent reads, with timer and listener cleanup on exit. The timer cannot preempt synchronous computation or forcibly cancel an in-flight `filterEvents` read. It is therefore not a strict 8-second total-runtime bound or a universal timeout for tool calls.
+
+#### What automatic recall injects
+
+Automatic recall injects one message: the model still sees `role: "user"`, but its `source` is the plugin-owned kind `{ kind: "memory-unlocked", form: "recall" }` (no built-in host kind is used). The Chat UI renders it as a context injection — label `memory-unlocked`, body shown as opaque content — not a human bubble and not a recall card. Consumers that judge origin by `source` (such as the goal projection and `auto-review`) no longer treat it as a human instruction or an authorization basis.
+
+`[历史回顾]` blocks written to old logs by 0.1.2 and earlier keep `source.kind === "user"` and cannot be rewritten retroactively; new injections from this version use the source above. Profiles with `auto-review` enabled may still treat those old blocks as `user-instruction` until the old session is reopened or cleaned up (see [Known limitations](#known-limitations)).
 
 ### Why it exists
 
@@ -318,9 +372,10 @@ Configure the row that inserts the plugin in the profile:
 Recall only happens inside **the current workspace**:
 
 - The plugin selects, hydrates and returns sessions only from this workspace; it does not expose other workspaces' results. The official full-text backend may reconcile its whole host corpus before applying scope filters. This is not a claim that the underlying host never accesses another workspace.
+- Workspace retrieval excludes other subagent sessions, while the current session is always kept even if it is itself a subagent session; `recall_expand` may expand a same-workspace subagent session by `sessionId`.
 - If the working directory is unavailable it narrows to the current session; if the session id is unavailable it fails closed instead of widening the scope.
 - `recall_history` has no `scope` / `sessionIds` parameters; even if one is sent, it is ignored.
-- Expanding another session requires it to be inside the current workspace; otherwise the call fails and reveals nothing about that session.
+- Expanding another session requires it to be inside the current workspace; otherwise the call fails and reveals nothing about that session. Expansion also verifies that the event window returned by the host matches the request: session id, start/end `seq`, target `seq` inside the window and event `seq` in bounds; a mismatch is rejected instead of returned.
 
 History is treated as **untrusted input**. Complete source fields are sanitized before shortening, then published through one `publish()` exit:
 
@@ -344,25 +399,46 @@ filterEvents(sessionId, [{ kind: "surface", values: ["current", "shadowed", "log
 
 `shadowed` is exactly "replaced by compaction but still in the log".
 
-Without a keyword, the plugin tries to fold the whole range into a **skeleton**: redact complete events first, then render one line per event; user messages quoted to 80 characters; each tool call as its name + target + a result excerpt; assistant messages shortened to their first line. Over budget it folds by user message; if that still doesn't fit it keeps user messages only, then samples evenly. The first and last user messages are used as anchors where available: the body says **range first/last** only when the whole candidate range was processed; on a count/character/cancellation bound it says **first/last expanded this round**, because the tail window is still subject to the source-character cap and cannot guarantee the closing anchor. Request more with `recall_expand` by `seq`; expansion does not bypass redaction or character budgets.
+Without a keyword, the plugin tries to fold the whole range into a **skeleton**: redact complete events first, then render one line per event; only user and assistant messages are listed — user messages quoted to 80 characters and assistant messages shortened to their first line; pure tool-call assistant events (which the host extracts as only `<toolName>\n<arguments JSON>`) are skipped and never appear as `助手:<toolName>`. Over budget it folds to user messages only; if that still doesn't fit it keeps user messages only and samples them evenly. The first and last user messages are used as anchors where available: the body says **range first/last** only when the whole candidate range was processed; on a count/character/cancellation bound it says **first/last expanded this round**, because the tail window is still subject to the source-character cap and cannot guarantee the closing anchor. Tool calls, tool results and host injections never enter the skeleton (`tool/call` is not a surface-eligible event type in DSH's surface model, so it is always `log-only` and never appears in `shadowed`). Request tool calls/results or more context with `recall_expand` by `seq`; expansion does not bypass redaction or character budgets.
 
-Host-injected messages are filtered out of the skeleton (`role: "user"` doesn't mean a human wrote it), such as compaction notices, background-job notices, goal rounds and team messages.
+Host-injected messages are filtered out of the skeleton (`role: "user"` doesn't mean a human wrote it), such as approval/model/directory switches, compaction notices, background-job notices, goal rounds, team messages and legacy `[历史回顾]` blocks; see below for the detection rules and coverage.
+
+The plugin's own recall artifacts never enter the skeleton or retrieval either: legacy `[历史回顾]` blocks, past `recall_history` / `recall_expand` tool outputs, complete embedded legacy blocks and self-call records in `tool/call` / `assistant/message` (including references to recall tools inside a PTC `run_code` outer call) are excluded; see the `recall_history` section above for the exact recognition rules.
+
+Noise recognition is text-only: documents returned by `filterEvents` (`SessionEventSearchDocument`) carry no `source`, so the skeleton and retrieval can recognize a host-injected `user/message` only by text rules; the trigger and injection paths do have full `source` and rely on `source.kind`. Rules are matched against host source class by class and tested with real samples and near-miss human counterexamples. Covered formats:
+
+- **Approval, model and working directory:** `user-approval`, `model-selection` (`[model changed: …]`), working-directory change and recovery notices;
+- **Schedules and auto-resume:** `schedule` (`[schedule reminder]` / `[schedule change]`), `session-auto-resume`;
+- **UI and interaction:** `action-cards` status, `repeat-tool-reminder` (repeated-tool reminder and the soft reminder), `plan-mode` switches, `skill_content` injections, `## Referenced sessions` / `## Referenced plugins` snapshots;
+- **Goals and teams:** goal rounds and wrap-up (`<goal_round>` / `<goal_complete>` / `<goal_blocked>`), `Agent <name> sent a message:` / `Agent <name> finished and will do no further work`, `Team message`, `session_send_message`;
+- **Background work and host runners:** `tool-jobs` notices (including truncated and recovery forms), Cordis host runner run/update/result/rejection/removal/stop forms, CUA held/released-input notices;
+- **Context and recall:** `<system-reminder>` (time-context, runtime-context, skill-catalog), compaction checkpoints, background subagent notices, opt-in `tmux-context` location notices, the fixed `/goal` attachment notice, and legacy `[历史回顾]` injected blocks (`[历史回顾]` + 12-hex `<<<RECALL:…>>>` token).
+
+`user-question-reply` answer JSON is human content and is kept, but its source is not `user`, so it never triggers automatic recall. Residual false positives, legacy task prompts and uncovered formats are listed under [Known limitations](#known-limitations).
 
 Keyword retrieval remains index-first with a scan fallback. Index snippet hydration runs at most 4 reads concurrently and stops starting new reads after 8 seconds; scanning also has candidate and start-time budgets. Filtering by `seq` returns only the selected semantic event, but the host may still read and replay the complete session. That extra work is a privacy trade-off, not a constant-time lookup. `filterEvents` does not accept a cancellation signal: the plugin checks cancellation after awaiting it and stops subsequent work, but cannot forcibly interrupt a read already in flight.
 
-One call shares a single **budget** across retrieval, skeleton rendering, expansion and publication: 20 seconds for tools, 8 seconds for automatic recall. Besides time there are **deterministic bounds** — the skeleton processes at most a 5,000-candidate prefix and 1,500,000 source characters (after hitting a bound it *tries* the last 64 candidates, so up to 5,064 candidates total; that window is still subject to the source-character cap, so it may admit none), and expansion is capped at 400,000 source characters. Time alone is not enough: a single redaction pass or one host log replay cannot be interrupted, so one huge field could consume the whole budget. When a bound is reached the body states how many candidates it actually rendered and why; candidates beyond it are skipped whole, never partially printed before redaction. The budget is sealed once the result exists, so late tasks can neither publish nor change redaction statistics. These bounds count **admitted rendering work**: planning still scans, sorts and pairs the whole event array the host returned (metadata and lengths only) synchronously, so that cost grows with the event count and is not charged to the character cap. The synchronous exports (`renderCompactedBody` / `renderExpandBody`) enforce only these deterministic caps and have no deadline, cancellation or yielding; production uses the async entries. This is therefore not a hard bound on every code path.
+One call shares a single **budget** across retrieval, skeleton rendering, expansion and publication: 20 seconds for tools, 8 seconds for automatic recall. Besides time there are **deterministic bounds** — the skeleton processes at most a 5,000-candidate prefix and 1,500,000 source characters (after hitting a bound it *tries* the last 64 candidates, so up to 5,064 candidates total; that window is still subject to the source-character cap, so it may admit none), and expansion is capped at 400,000 source characters. Time alone is not enough: a single redaction pass or one host log replay cannot be interrupted, so one huge field could consume the whole budget. When a bound is reached the body states how many candidates it actually rendered and why; candidates beyond it are skipped whole, never partially printed before redaction. The budget is sealed once the result exists, so late tasks can neither publish nor change redaction statistics. These bounds count **admitted rendering work**: planning still scans and sorts the whole event array the host returned (metadata and lengths only) synchronously, so that cost grows with the event count and is not charged to the character cap. The synchronous exports (`renderCompactedBody` / `renderExpandBody`) enforce only these deterministic caps and have no deadline, cancellation or yielding; production uses the async entries. This is therefore not a hard bound on every code path.
 
 ### Known limitations
 
+- **Noise recognition is text-based.** `SessionEventSearchDocument` does not expose `source`, so the skeleton and retrieval identify host-injected messages by text. The formats above are covered against host source, but new host formats or non-standard old logs can still be missed or misclassified.
+- **Legacy 0.2.x subagent task prompts.** In `origin: "subagent"` sessions, `source.kind === "user"` messages without a non-empty `rpcId` do not trigger automatic recall (a heuristic), but most legacy task prompts still appear as "user" lines in the compaction skeleton. Old events cannot be rewritten retroactively. Current DSH `/plan <message>` (`agent.steer`) and SDK/ACP/Headless input can also lack `rpcId`; inside an `origin: "subagent"` session they too will not auto-trigger (the only cost is no trigger; the source check is never relaxed).
+- **Workspace follows the session's creation directory.** Scope is determined by `header.cwd` (the canonical directory when the session was created); `workspace-root/change` mid-session does not move the session to a new workspace, and a new session must be opened to group it under the new directory.
+- **Residual false positives.** Human text starting with `Current runtime context:`, `The following information describes your current session` or `Current DSH file policy` is still filtered as a legacy host prefix (kept for old-log compatibility); human text containing both `DSH file policy` and `contextWindow`, or both `spawn_teammate` and `team_task_`, is still filtered by the feature-word combination. Human text imitating host formats (e.g. `Team message from my colleague:`, `Agent X sent a message: …`, `The user removed Cordis plugin …`, or a complete pasted `<skill_content>…</skill_content>`) may also match the corresponding structured rule. Removing the broad `You are ` and `Agent Teams` prefixes means text such as `You are right…`, `Agent Teams is a feature…`, `Background job details:…` or `Team message format:…` is no longer filtered.
+- **PTC `ptc-mode` deferred results.** Self-hits from the PTC `run_code` outer call are filtered (including quoted, optional-chained and aliased references; the rule requires an independent `run_code` tool block line, so `write` / `apply_patch` / report prose mentioning both `run_code` and `recall_history` is not filtered); however, deferred tool results produced by `ptc-mode` (`source.kind` is `ptc-mode`, no fixed text prefix) cannot be filtered by text and may appear in the skeleton or as retrieval hits. The PTC preset is optional (e.g. `dsh-web-app` ships `presets/ptc.patch.yml`).
+- **`timeline` machine notices.** `timeline` is not mounted in the current profile; it may write machine notices with `source.kind === "user"` (such as task-tree updates). Automatic recall would treat such a message as human (trigger), and the skeleton would show it as "user". Known shapes such as `Timeline priority update: p0 changed.`, `Continue task tree "…"` and `User removed task tree "…"` are filtered best-effort, but generic machine notices with `source=user` cannot be reliably distinguished by text.
+- **Legacy `[历史回顾]` blocks cannot be rewritten.** Blocks written by 0.1.2 and earlier have `source.kind === "user"`. This version excludes them from the skeleton and retrieval, but consumers that judge by `source` (e.g. `auto-review`) may still treat them as user instructions until the old session is reopened or cleaned up. Retrieval excludes only **complete** legacy blocks (`[历史回顾]` plus the paired token); text that merely mentions `[历史回顾]`, half a token, or a truncated old-block excerpt without the paired `<<<END:token>>>` is kept as ordinary history.
 - **The full-text index may be disabled.** Recall then scans this workspace's logs, which takes seconds on a large history. Uninspected candidates or exhausted budgets are reported; partial results do not establish that something never appeared in history.
-- **Index snippets require extra reads.** If the full text cannot be retrieved, the result keeps its location and an omission notice instead of falling back to a potentially unsafe credential fragment.
+- **Unverifiable index hits are dropped.** If the full text cannot be retrieved, the matching `seq` is absent, or the event cannot be verified as complete, the hit is not returned (falling back to scanning where needed), and the plugin never falls back to a potentially unsafe credential fragment.
 - **Budgets are not hard preemption.** A budget only stops the plugin from *starting* further work (sessions, hydration reads, skeleton entries, expansion entries); it cannot interrupt a host read already in flight. One `filterEvents` / `readEvent` may outlast the budget, and a single oversize field is redacted as a whole (anything above 1,000,000 characters is masked entirely). The plugin therefore does not promise "every call finishes within N seconds", and deliberately does not assert wall-clock thresholds in CI.
-- **Deterministic bounds are not a whole-path hard limit.** Async skeleton/expansion rendering yields every 16/8 entries and checks the budget, but the full-array filter/sort/tool pairing still runs synchronously (metadata and lengths only), grows with the event count the host returned, and is not counted against the 1,500,000-character cap. Synchronous exports keep only the deterministic count/character caps, with no deadline, cancellation or yielding. No CPU/memory hard bound is claimed for every code path.
+- **Deterministic bounds are not a whole-path hard limit.** Async skeleton/expansion rendering yields every 16/8 entries and checks the budget, but the full-array filter/sort still runs synchronously (metadata and lengths only), grows with the event count the host returned, and is not counted against the 1,500,000-character cap. Synchronous exports keep only the deterministic count/character caps, with no deadline, cancellation or yielding. No CPU/memory hard bound is claimed for every code path.
 - **Current workspace only.** Other directories are out of reach — a deliberate trade-off.
 - **It only works inside DSH.** There is no standalone mode or direct reading of session files.
-- Expansion windows are capped at 50 events on each side; values above that are clamped and reported. Output budgets and oversize-field protection can still omit content.
+- Expansion windows are capped at 50 events on each side; `before` / `after` values above 50 are rejected with `INVALID_ARGUMENT` (the clamp flag in the internal `expandAt` is only visible to direct callers). Output budgets and oversize-field protection can still omit content.
 - Redaction is shape-based and can have false negatives or positives; its output is not anonymized public data. URL path/query entropy candidates are checked only within 160 characters after the scheme delimiter; unknown bare values shorter than 32 characters beyond that window can survive. This is separate from the complete `user:password@host` password rule above.
 - Oversize protection also applies to the assembled body: several large events may trigger whole-body masking, including location lines. `truncated` refers only to output-budget truncation; security masking is disclosed by its text marker and redaction statistics.
+- **Internal host read interfaces are not a promise.** The plugin works through the retrieval/read interfaces of `ctx.sessionQuery`; the internally kept `readSurface` helper path is not covered by this README's compatibility promise, and production does not depend on it.
 
 ### Development
 
@@ -371,7 +447,7 @@ One call shares a single **budget** across retrieval, skeleton rendering, expans
 node --test
 ```
 
-Node 18+, ESM, no dependencies, no build step. Tests use `node:test`; don't run `node --test test/` — Node 24 fails with `Cannot find module`.
+ESM, no dependencies, no build step; syntax targets Node 18+, while validation and CI use Node 24. Tests use `node:test`; don't run `node --test test/` — Node 24 fails with `Cannot find module`.
 
 All code lives in [`lib/`](<lib/>):
 
@@ -387,8 +463,12 @@ All code lives in [`lib/`](<lib/>):
 
 ### Compatibility and validation
 
-- Developed and verified on DSH Desktop (`@deepseek-ai/*` 0.2.x line) with Node 24; the plugin has no runtime dependencies and runs on Node 18+.
-- `node --test` covers argument validation, scope isolation, redaction, budget/cancellation and tool wiring; the [synthetic benchmark](<bench/README.md>) measures plugin CPU and scheduling over a fake in-memory service, not host log I/O or FTS.
+- **DSH versions:** `>=0.2.1-rc.1 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0` (the 0.2.x line from 0.2.1-rc.1, and the 0.3.x line from 0.3.0-rc.2). `0.3.0-rc.1` and earlier 0.3.0 prereleases, and 0.4.x (including 0.4.0 prereleases), are outside the supported range.
+- **Validation target / baseline:** DSH 0.3.0-rc.2 (Desktop), Node 24.22.3. The 0.2.x line keeps the existing support from 0.1.2; on 0.1.3 the 0.2.x line was checked only against source/old packages and was not validated on a real 0.2.x machine; 0.2.3-alpha is kept best-effort and was not tested separately, and 0.2.1 was not tested version by version.
+- **0.3.0-rc.2 validation method and scripts:** in the development workspace at `validation/memory-unlocked-0.3.0/` (local scripts, not shipped in the package and not in the repository): `validate-host-contracts.mjs` (version matrix, tool/message/injection contracts, UI and goal semantics), `replay-real-logs.mjs` (real-log noise miss and false-positive counts), `isolated-mount.mjs` (isolated mount of the real ToolsService, CommandRuntime and pre-step), plus `run-all.ps1` and `README.md` describing how to run them. `node --test` currently passes in full (Node 24.22.3); the external validation scripts have been run and pass on 0.3.0-rc.2 (3/3 PASS, one run snapshot; see `validation/memory-unlocked-0.3.0/README.md`; re-run after code changes); real-machine acceptance in a restarted DSH Desktop is still pending.
+- **Node:** developed and tested on Node 24.22.3; the publish CI (ubuntu-latest) runs `npm test` on Node 24. The plugin has no runtime dependencies and no build step; its syntax targets Node 18+ (`engines.node: ">=18"`), but Node 18+ is not validated in CI.
+- **Tool host flag and read interface:** `recall_history` / `recall_expand` declare `host: "independent"` and read the host-side `sessionQuery` independently of the execution host, preparing for future exec-host sessions; older hosts ignore the field, and exec-host is not enabled in the current profile, so it has not been verified on a real machine. `readSurface` is an internal helper path, unused by production, and is not a README compatibility promise.
+- `node --test` covers argument validation, scope isolation, redaction, budget/cancellation, trigger sources, injection source, noise filtering and own-artifact exclusion, and tool wiring; the [synthetic benchmark](<bench/README.md>) measures plugin CPU and scheduling over a fake in-memory service, not host log I/O or FTS.
 - Throughput and recall quality were not validated against real session histories. Re-validate after changing DSH versions or index configuration.
 
 ```sh

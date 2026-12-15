@@ -17,10 +17,11 @@ const ME = "me";
 /** 其它会话 —— 任何输出/任何服务调用里都**不允许**出现它。 */
 const OTHER = "other-session";
 
-function searchHit(seq, { id = ME, cwd = CWD, createdAt = 100, origin, snippet = "片段" } = {}) {
+function searchHit(seq, { id = ME, cwd = CWD, createdAt = 100, origin, delegationDepth, snippet = "片段", type = "assistant/message" } = {}) {
 	const header = { id, cwd, createdAt, isSeeded: false };
-	if (origin) header.origin = origin;
-	return { header, live: true, persisted: false, bestMatch: { sessionId: id, seq, type: "assistant/message", time: 1000 + seq, surface: "current", snippet } };
+	if (origin !== undefined) header.origin = origin;
+	if (delegationDepth !== undefined) header.delegationDepth = delegationDepth;
+	return { header, live: true, persisted: false, bestMatch: { sessionId: id, seq, type, time: 1000 + seq, surface: "current", snippet } };
 }
 
 test("★ 索引路径:命中带 seq(钻取链不断),且只认当前会话", async () => {
@@ -28,6 +29,10 @@ test("★ 索引路径:命中带 seq(钻取链不断),且只认当前会话", as
 		async searchSessions(request) {
 			calls.searchSessions.push(request);
 			return { items: [searchHit(42)] };
+		},
+		async filterEvents(sessionId, filters) {
+			const seq = Array.isArray(filters) && filters[0]?.kind === "seq" ? filters[0].from : 42;
+			return [{ sessionId, seq, type: "assistant/message", time: 1000, surface: "current", text: "证书 历史命中" }];
 		}
 	});
 	const out = await searchCorpus(sq, { query: "证书", limit: 5 }, { config: CONFIG, sessionId: ME });
@@ -46,6 +51,9 @@ test("★ 索引后端忽略 id 过滤器时,别的会话的命中被就地丢�
 		async searchSessions() {
 			// 敌意/有 bug 的后端:把别的会话也塞回来
 			return { items: [searchHit(1, { id: OTHER }), searchHit(2, { id: ME }), searchHit(3, { id: "third" })] };
+		},
+		async filterEvents(sessionId, filters) {
+			return [{ sessionId, seq: filters?.[0]?.from ?? 2, type: "assistant/message", time: 1, surface: "current", text: "历史命中" }];
 		}
 	});
 	const out = await searchCorpus(sq, { query: "x", limit: 5 }, { config: CONFIG, sessionId: ME });
@@ -55,7 +63,10 @@ test("★ 索引后端忽略 id 过滤器时,别的会话的命中被就地丢�
 
 test("★ N1:索引路径 inspected 按会话去重,同会话多个 seq 不放大成多个会话", async () => {
 	const { sq } = fakeSessionQuery({
-		async searchSessions() { return { items: [searchHit(41), searchHit(42)] }; }
+		async searchSessions() { return { items: [searchHit(41), searchHit(42)] }; },
+		async filterEvents(sessionId, filters) {
+			return [{ sessionId, seq: filters?.[0]?.from ?? 41, type: "assistant/message", time: 1, surface: "current", text: "历史命中" }];
+		}
 	});
 	const out = await searchCorpus(sq, { query: "x", limit: 5 }, { config: CONFIG, sessionId: ME });
 	assert.equal(out.mode, "index");
@@ -97,7 +108,7 @@ test("索引无命中 → 扫描兜底(并说明降级原因)", async () => {
 	});
 	const out = await searchCorpus(sq, { query: "证书", limit: 5 }, { config: CONFIG, sessionId: ME });
 	assert.equal(out.mode, "scan");
-	assert.ok(out.degraded.includes("索引没有返回命中"));
+	assert.ok(out.degraded.includes("索引没有可用命中"));
 	assert.equal(out.hits[0].seq, 7, "扫描命中同样要带 seq");
 	assert.ok(out.hits[0].snippet.includes("扫描到的正文"));
 	assert.deepEqual(scanned, [ME], "★ 只解压当前会话");
@@ -396,6 +407,47 @@ test("★ 当前会话自己是子代理会话时也不得被剔除(按 origin �
 	assert.deepEqual(calls.filterEvents.map((call) => call.sessionId), [ME], "别的会话(含子代理)一个都不读");
 });
 
+test("★ 索引路径:排除其它 subagent 会话(含 origin 缺省+depth 兜底),但保留当前会话与 side/rewind", async () => {
+	const items = [
+		searchHit(1, { id: ME, origin: "subagent" }),                          // 当前会话自己是 subagent ⇒ 保留
+		searchHit(2, { id: "sib-sub", origin: "subagent" }),                   // 他会话 subagent ⇒ 排除
+		searchHit(3, { id: "sib-depth", delegationDepth: 1 }),                 // origin 缺省 + depth>0 ⇒ 排除
+		searchHit(4, { id: "sib-side", origin: "side", delegationDepth: 0 }),  // side ⇒ 保留
+		searchHit(5, { id: "sib-rewind", origin: "rewind" }),                  // rewind ⇒ 保留
+		searchHit(6, { id: "sib-normal" })                                     // 普通同工作区会话 ⇒ 保留
+	];
+	const { sq, calls } = fakeSessionQuery({
+		async searchSessions() { return { items }; },
+		async filterEvents(sessionId, filters) {
+			calls.filterEvents.push({ sessionId, filters });
+			const seq = Array.isArray(filters) && filters[0]?.kind === "seq" ? filters[0].from : 1;
+			return [{ sessionId, seq, type: "user/message", time: 1, surface: "current", text: `历史 ${sessionId}` }];
+		}
+	});
+	const out = await searchCorpus(sq, { query: "历史", limit: 10 }, { config: CONFIG, sessionId: ME, cwd: CWD });
+	assert.equal(out.mode, "index");
+	const expected = [ME, "sib-normal", "sib-rewind", "sib-side"].sort();
+	assert.deepEqual(out.hits.map((hit) => hit.sessionId).sort(), expected,
+		"★ 当前会话(即使 subagent)与 side/rewind 保留;他会话 subagent/depth 排除");
+	assert.deepEqual(calls.filterEvents.map((call) => call.sessionId).sort(), expected,
+		"被排除的 subagent 命中不应被补读");
+	assert.equal(JSON.stringify(out).includes("sib-sub"), false, "被排除的会话 id 不得进结果");
+	assert.equal(JSON.stringify(out).includes("sib-depth"), false);
+});
+
+test("★ 扫描路径:side/rewind 不是子代理(保留),subagent 与 depth 兜底排除", () => {
+	const records = [
+		sessionRecord(ME, { cwd: CWD }),
+		sessionRecord("side", { cwd: CWD, origin: "side" }),
+		sessionRecord("rewind", { cwd: CWD, origin: "rewind" }),
+		sessionRecord("sub", { cwd: CWD, origin: "subagent" }),
+		{ header: { id: "depth", cwd: CWD, createdAt: 1, isSeeded: false, delegationDepth: 1 }, live: false, persisted: true }
+	];
+	const kept = filterRecords(records, { cwd: CWD, currentSessionId: ME }).map((record) => record.sessionId).sort();
+	assert.deepEqual(kept, [ME, "rewind", "side"].sort(),
+		"★ work 区模式排除 subagent 与 depth 兜底,但 side/rewind 保留");
+});
+
 test("★ filterRecords:id-only;没有显式 id 时 fail closed(绝不等于'不过滤')", () => {
 	const records = [sessionRecord(ME, { cwd: CWD }), sessionRecord(OTHER, { cwd: "D:\\other" })];
 	assert.deepEqual(filterRecords(records, { sessionIds: [ME] }).map((record) => record.sessionId), [ME]);
@@ -432,11 +484,14 @@ test("★ exec.signal 透到所有接受它的服务调用;filterEvents 不接�
 		},
 		async readEvent(request, signal) {
 			seen.readEvent.push(signal);
-			return { session: { id: request.sessionId }, inheritedEventCount: 0, startSeq: 1, endSeq: 1, target: null, events: [] };
+			return {
+				session: { id: request.sessionId }, inheritedEventCount: 0, startSeq: 1, endSeq: 1, target: null,
+				events: [{ seq: 1, type: "user/message", time: 1, surfaceOp: "append", data: { content: [{ type: "text", text: "一" }] } }]
+			};
 		},
-		async readSurface(sessionId, signal) {
-			seen.readSurface.push(signal);
-			return { session: { id: sessionId }, inheritedEventCount: 0, capturedThroughSeq: 1, events: [] };
+		async readSurface(...args) {
+			seen.readSurface.push(args);
+			return { session: { id: args[0] }, inheritedEventCount: 0, capturedThroughSeq: 1, events: [] };
 		}
 	});
 	await searchCorpus(sq, { query: "x", limit: 5 }, { config: CONFIG, sessionId: ME, signal: controller.signal });
@@ -445,8 +500,10 @@ test("★ exec.signal 透到所有接受它的服务调用;filterEvents 不接�
 	assert.deepEqual(seen.filterEventsArity, [2], "★ filterEvents 没有 Signal 参数,只能传 (sessionId, filters)");
 	await expandAt(sq, { sessionId: ME, seq: 1 }, CONFIG, controller.signal);
 	assert.equal(seen.readEvent[0], controller.signal, "readEvent 接受 Signal");
+	// ★ P1-5:真实 readSurface(sessionId) 只收一个参数(0.2.1-rc.1 起即如此),不得多传 signal。
 	await expandTail(sq, ME, { signal: controller.signal });
-	assert.equal(seen.readSurface[0], controller.signal, "readSurface 接受 Signal");
+	assert.deepEqual(seen.readSurface[0], [ME], "★ readSurface 只收 (sessionId) 单参,不得把 signal 透传进去");
+	assert.equal(seen.readSurface[0].length, 1, "★ arity=1");
 });
 
 test("★ 已中止的信号:不抛、不假装扫完,交回中止前已拿到的部分", async () => {
@@ -491,11 +548,12 @@ test("expandAt:成功窗口带 startSeq/endSeq/targetSeq;before 超限如实标�
 	const { sq, calls } = fakeSessionQuery({
 		async readEvent(request) {
 			calls.readEvent.push(request);
+			// 真实 SessionEvent 形状:顶层无 sessionId/surface,带 surfaceOp。
 			return {
 				session: { id: request.sessionId }, inheritedEventCount: 1, startSeq: 2, endSeq: 6,
 				target: { seq: 4 }, events: [
-					{ sessionId: request.sessionId, seq: 2, type: "user/message", time: 1, surface: "current", data: { content: [{ type: "text", text: "二" }] } },
-					{ sessionId: request.sessionId, seq: 4, type: "assistant/message", time: 2, surface: "current", data: { message: { content: [{ type: "text", text: "四" }] } } }
+					{ seq: 2, type: "user/message", time: 1, surfaceOp: "append", data: { content: [{ type: "text", text: "二" }] } },
+					{ seq: 4, type: "assistant/message", time: 2, surfaceOp: "append", data: { message: { content: [{ type: "text", text: "四" }] } } }
 				]
 			};
 		}
@@ -529,8 +587,8 @@ test("expandTail:不给 seq 时取该会话最近的表层事件", async () => {
 			return {
 				session: { id: sessionId }, inheritedEventCount: 0, capturedThroughSeq: 20,
 				events: [
-					{ sessionId, seq: 1, type: "user/message", time: 1, surface: "current", data: { content: [{ type: "text", text: "老" }] } },
-					{ sessionId, seq: 2, type: "user/message", time: 2, surface: "current", data: { content: [{ type: "text", text: "新" }] } }
+					{ seq: 1, type: "user/message", time: 1, surfaceOp: "append", data: { content: [{ type: "text", text: "老" }] } },
+					{ seq: 2, type: "user/message", time: 2, surfaceOp: "append", data: { content: [{ type: "text", text: "新" }] } }
 				]
 			};
 		}

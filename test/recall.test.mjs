@@ -7,6 +7,7 @@ import {
 	DEFAULT_CONFIG,
 	DEFAULT_TRIGGERS,
 	INJECTED_ID_PREFIX,
+	INJECTED_SOURCE_KIND,
 	MAX_LIMIT,
 	MAX_QUERY_CHARS,
 	MAX_WINDOW,
@@ -199,7 +200,7 @@ test("normalizeTriggers:去重 / 去空 / 截断 / 非法回落 / 不交出冻�
 	assert.notEqual(normalizeTriggers(undefined), DEFAULT_TRIGGERS, "★ 必须返回副本,不能把冻结数组交出去");
 });
 
-test("findTrigger:只看 user 消息,且最新的优先;非字符串内容不炸", () => {
+test("findTrigger:只看人类 user 消息,且最新的优先;非字符串内容不炸", () => {
 	const messages = [
 		userMessage("大记忆恢复术 另一组关键词"),
 		{ role: "assistant", content: [{ type: "text", text: "大记忆恢复术 助手说的不算" }] },
@@ -209,8 +210,10 @@ test("findTrigger:只看 user 消息,且最新的优先;非字符串内容不炸
 	assert.equal(findTrigger(messages).messageIndex, 2);
 	// 只有助手消息 → 不触发
 	assert.equal(findTrigger([{ role: "assistant", content: [{ type: "text", text: "大记忆恢复术" }] }]), null);
-	// role 缺失(裸字符串)也当成用户消息处理
-	assert.equal(findTrigger(["大记忆恢复术 裸串"]).keyword, "裸串");
+	// ★ 裸字符串没有 role/source ⇒ 严格 source 判据下**不算人类**,不再触发
+	assert.equal(findTrigger(["大记忆恢复术 裸串"]), null, "裸字符串不是人类消息");
+	// 有 role 但没有 source 的旧形状同样不触发(完整矩阵见 trigger-source.test.mjs)
+	assert.equal(findTrigger([{ role: "user", content: [{ type: "text", text: "大记忆恢复术 无 source" }] }]), null);
 	assert.equal(findTrigger([{ role: "user" }]), null);
 });
 
@@ -266,7 +269,12 @@ test("★ buildInjectedMessage:模板无 id 也补 id(纵深防御要靠它);没
 	// 它也是 findTrigger 识别"自己注入块"的唯一标记。那属于**纵深防御**:
 	// 宿主目前不会把会话表层重新 claim 一遍(论证见 findTrigger 的注释),
 	// 但成本只是一次前缀比较,宿主行为一变就得靠它。
-	const noId = buildInjectedMessage([userMessage("触发")], { messageIndex: 0 }, "x");
+	// 模板故意不带 id(旧/畸形消息形状):helper 的 userMessage 会补 id,这里手写最小模板
+	const noId = buildInjectedMessage(
+		[{ role: "user", content: [{ type: "text", text: "触发" }], source: { kind: "user" } }],
+		{ messageIndex: 0 },
+		"x"
+	);
 	assert.equal(typeof noId.id, "string", "★ 必须补出 id");
 	assert.ok(noId.id.startsWith(INJECTED_ID_PREFIX), "★ id 必须带注入块前缀,findTrigger 靠它识别");
 	const fallback = buildInjectedMessage([], { messageIndex: -1 }, "x");
@@ -287,18 +295,31 @@ test("★ 纵深防御:findTrigger 跳过本插件自己注入的那条消息(�
 	assert.equal(findTrigger([userMessage("DJYHFS 证书", { id: "host-1" })]).keyword, "证书");
 });
 
-test("★ buildInjectedMessage:不克隆模板的 source(避免复制人类 rpcId / 被宿主上下文投影认领)", () => {
-	const template = userMessage("触发", { id: "m1", source: { kind: "user", rpcId: "r1" } });
+test("★ buildInjectedMessage:注入 source 是生产者自有 kind,不克隆模板的 source(避免复制人类 rpcId / 被宿主语义认领)", () => {
+	assert.equal(INJECTED_SOURCE_KIND, "memory-unlocked");
+	const expectedSource = { kind: "memory-unlocked", form: "recall" };
+	const template = userMessage("触发", {
+		id: "m1",
+		extraField: "保留",
+		source: { kind: "user", rpcId: "r1", clientTimeZone: "Asia/Shanghai", senderSessionId: "parent-1", form: "snapshot" }
+	});
 	const injected = buildInjectedMessage([template], { messageIndex: 0 }, "x");
-	assert.deepEqual(injected.source, { kind: "user" }, "★ source 必须是显式 {kind:'user'},不能带模板的 rpcId");
+	assert.deepEqual(injected.source, expectedSource, "★ source 必须是 {kind:'memory-unlocked', form:'recall'}");
 	assert.notEqual(injected.source, template.source, "必须是新对象,不能共用引用");
-	assert.deepEqual(template.source, { kind: "user", rpcId: "r1" }, "★ 模板本身不能被改动");
+	assert.deepEqual(template.source, { kind: "user", rpcId: "r1", clientTimeZone: "Asia/Shanghai", senderSessionId: "parent-1", form: "snapshot" }, "★ 模板本身不能被改动");
+	assert.equal(injected.extraField, "保留", "模板其它必需字段保留");
+	assert.equal("rpcId" in injected.source, false, "★ 不复制人类 rpcId");
+	assert.equal("clientTimeZone" in injected.source, false, "★ 不复制人类 clientTimeZone");
+	assert.equal("senderSessionId" in injected.source, false, "★ 不复制模板 senderSessionId");
+	assert.equal("rpcId" in injected, false, "注入消息顶层不得带 rpcId");
+	assert.equal("clientTimeZone" in injected, false, "注入消息顶层不得带 clientTimeZone");
+	assert.equal("senderSessionId" in injected, false, "注入消息顶层不得带 senderSessionId");
 	// 模板没有 source 时也要给
 	const bare = buildInjectedMessage([{ role: "user", content: [] }], { messageIndex: 0 }, "x");
-	assert.deepEqual(bare.source, { kind: "user" });
+	assert.deepEqual(bare.source, expectedSource);
 	// 最小形状(找不到模板)同样带 source
 	const fallback = buildInjectedMessage([], { messageIndex: -1 }, "x");
-	assert.deepEqual(fallback.source, { kind: "user" });
+	assert.deepEqual(fallback.source, expectedSource);
 });
 
 test("★ 关键词上限:触发词后面超长时只取前 MAX_QUERY_CHARS 个字符", () => {

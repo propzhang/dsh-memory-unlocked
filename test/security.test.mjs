@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { apply } from "../lib/index.js";
 import { createRedactionContext, publish } from "../lib/publish.js";
-import { normalizeConfig, skeletonEntry } from "../lib/recall.js";
+import { normalizeConfig, renderCompactedBody, skeletonEntry } from "../lib/recall.js";
 import { MASK, MAX_REDACT_CHARS, looksLikePlaceholder, redact } from "../lib/redact.js";
 import { safeSnippet, searchCorpus } from "../lib/search.js";
 import { fakeCtx, fakeSessionQuery, sessionRecord, userMessage } from "./helpers.mjs";
@@ -37,7 +37,7 @@ function assertAbsent(value, secret = PASSWORD) {
 for (const type of ["user/message", "assistant/message"]) {
 	test(`complete ${type} is redacted before the 80-character skeleton cut`, () => {
 		const context = createRedactionContext();
-		const entry = skeletonEntry(doc(boundaryText(80), { type }), undefined, context);
+		const entry = skeletonEntry(doc(boundaryText(80), { type }), context);
 		assertAbsent(entry);
 		assert.ok(entry.line.includes(MASK));
 		const output = publish(entry.line, { redaction: context });
@@ -45,18 +45,48 @@ for (const type of ["user/message", "assistant/message"]) {
 	});
 }
 
-test("complete tool arguments are redacted before the 60-character target cut", () => {
-	const text = "read\n" + boundaryText(60, '{"url":"') + '"}';
-	const entry = skeletonEntry(doc(text, { type: "tool/call" }));
-	assertAbsent(entry);
-	assert.ok(entry.line.includes(MASK));
+test("tool calls and tool results never enter the skeleton (honest Option A shape)", () => {
+	// Option A:骨架只呈现 user/assistant 消息 —— tool/call 不产生任何"工具:"行,
+	// tool/result 也不再作为配对摘要出现;所以这里没有"先脱敏再裁工具摘要"的路径。
+	const call = skeletonEntry(doc("read\n" + boundaryText(60, '{"url":"') + '"}', { type: "tool/call" }));
+	assert.equal(call, null, "tool/call 不进骨架(不再有 60 字目标截断)");
+	const result = skeletonEntry(doc(boundaryText(40), { seq: 2, type: "tool/result" }));
+	assert.equal(result, null, "tool/result 不进骨架(不再有 40 字结果摘要)");
+	// 端到端:即使 tool/result 里含凭据,压缩骨架也不得漏出任何片段
+	const body = renderCompactedBody({
+		sessionId: ME,
+		scope: { sessionId: ME, cwd: "C:\\work" },
+		docs: [
+			doc("真正的用户消息"),
+			{ sessionId: ME, seq: 2, type: "tool/result", time: 2, surface: "shadowed", text: `工具输出 ${PASSWORD}` }
+		],
+		counts: { current: 0, shadowed: 2, "log-only": 0 },
+		others: [],
+		budget: 3000
+	});
+	assertAbsent(body);
+	assert.ok(body.includes("真正的用户消息"));
+	assert.equal(body.includes("工具输出"), false, "工具结果正文不应出现在骨架里");
 });
 
-test("complete tool result is redacted before the 40-character outcome cut", () => {
-	const entry = skeletonEntry(doc('read\n{"file_path":"sample.txt"}', { type: "tool/call" }),
-		doc(boundaryText(40), { seq: 2, type: "tool/result" }));
-	assertAbsent(entry);
-	assert.ok(entry.line.includes(MASK));
+test("pure tool-call assistant docs never enter skeleton as 助手:<toolName> (real extraction shape)", () => {
+	// 宿主把 assistant 的 tool-call block 抽取为 `<toolName>\n<arguments JSON>`;
+	// 纯工具调用的 assistant 事件不能以 `助手:pwsh` 之类混进"谁说了什么"。
+	for (const [text, label] of [
+		['pwsh\n{"command":"Get-ChildItem"}', "pwsh"],
+		['memory_read\n{"path":"C:\\\\work\\\\a.txt"}', "memory_read"],
+		['apply_patch\n{\n  "patch": "*** Begin Patch"\n}', "apply_patch 多行 JSON"]
+	]) {
+		assert.equal(skeletonEntry({ seq: 1, type: "assistant/message", time: 1, text }), null, label);
+	}
+	// 有正文的 assistant 消息保留正文首行
+	const mixed = skeletonEntry({ seq: 2, type: "assistant/message", time: 2, text: '我先检查文件\nmemory_read\n{"path":"x"}' });
+	assert.ok(mixed);
+	assert.ok(mixed.line.includes("我先检查文件"));
+	// 普通助手文本即使恰好是一个工具名(无 JSON 第二行)也不误杀
+	const plain = skeletonEntry({ seq: 3, type: "assistant/message", time: 3, text: "pwsh" });
+	assert.ok(plain);
+	assert.ok(plain.line.includes("pwsh"));
 });
 
 test("multiline private-key body is removed before assistant first-line selection", () => {
@@ -103,20 +133,24 @@ test("index fragments are replaced by exact, complete semantic text before publi
 });
 
 for (const mode of ["failure", "wrong-session", "wrong-seq", "missing"]) {
-	test(`index hydration ${mode} omits unsafe raw snippet without echoing backend data`, async () => {
+	test(`index hydration ${mode} drops unverified hit and falls back to scan without echoing backend data`, async () => {
 		const fixture = setup({
 			async searchSessions() { return { items: [indexHit()] }; },
-			async filterEvents() {
+			async filterEvents(_sessionId, filters) {
 				if (mode === "failure") throw new Error(`password=${JSON_SECRET}`);
 				if (mode === "missing") return [];
+				// 只有按 seq 补读时才返回"不可信"文档;扫描兜底按 text 读不到命中。
+				if (!Array.isArray(filters) || filters[0]?.kind !== "seq") return [];
 				return [doc(PASSWORD, mode === "wrong-session" ? { sessionId: "outside-synthetic" } : { seq: 2 })];
 			}
 		});
 		const value = await fixture.tools.get("recall_history").execute({ query: "a" }, { agent: AGENT });
 		assertAbsent(value);
 		assertAbsent(value, JSON_SECRET);
-		assert.ok(value.published.text.includes("摘要已省略"));
-		assert.ok(value.published.text.includes("seq=1"));
+		assert.equal(value.ok, true);
+		assert.equal(value.mode, "scan", "未通过完整文本核对的索引命中必须丢弃并回退扫描");
+		assert.equal(value.published.text.includes("摘要已省略"), false);
+		assert.equal(value.published.text.includes("seq=1"), false);
 	});
 }
 
@@ -239,21 +273,45 @@ test("index observes cancellation after the last hydration microtask", async () 
 	assert.equal(result.truncatedReason, "abort");
 });
 
-test("zero hydration budget publishes locations only, without reading or leaking fragments", async () => {
+test("zero hydration budget drops unverified index hits instead of publishing unchecked locations", async () => {
 	let reads = 0;
 	const fixture = setup({ async searchSessions() { return { items: [indexHit()] }; }, async filterEvents() { reads += 1; return []; } });
 	const result = await searchCorpus(fixture.sq, { query: "a" }, { config: CONFIG, sessionId: ME, scanBudgetMs: 0 });
 	assert.equal(reads, 0);
 	assertAbsent(result);
-	assert.ok(result.hits[0].snippet.includes("摘要已省略"));
+	assert.equal(result.hits.length, 0, "hydration 未能核对完整文本 ⇒ 不把索引命中当作已验证命中返回");
+	assert.equal(JSON.stringify(result).includes("摘要已省略"), false);
 });
 
-for (const mismatch of ["header", "event"]) {
-	test(`expand refuses ${mismatch} session identity mismatch without echoing content`, async () => {
-		const fixture = setup({ async readEvent() {
-			return { session: { id: mismatch === "header" ? "outside-synthetic" : ME }, startSeq: 1, endSeq: 1,
-				events: [{ seq: 1, sessionId: mismatch === "event" ? "outside-synthetic" : ME, type: "user/message", data: { text: JSON_SECRET } }] };
-		} });
+/** 真实 SessionEvent 形状(无 sessionId/surface,带 surfaceOp)。 */
+const realEvent = (seq, text) => ({
+	seq,
+	type: "user/message",
+	time: seq,
+	surfaceOp: "append",
+	data: { content: [{ type: "text", text }] }
+});
+
+// 窗口一致性校验:header 不匹配、request.seq 超窗、start>end、空 events、
+// 事件 seq 超出窗口、events 不含目标 seq —— 任一失败都拒绝且不回显内容。
+const windowMismatches = {
+	"header": () => ({ session: { id: "outside-synthetic" }, startSeq: 1, endSeq: 1, events: [realEvent(1, JSON_SECRET)] }),
+	"request-seq-outside-window": () => ({ session: { id: ME }, startSeq: 2, endSeq: 2, events: [realEvent(2, JSON_SECRET)] }),
+	"start-after-end": () => ({ session: { id: ME }, startSeq: 3, endSeq: 1, events: [realEvent(1, JSON_SECRET)] }),
+	"empty-events": () => ({ session: { id: ME }, startSeq: 1, endSeq: 1, events: [] }),
+	"event-seq-outside-window": () => ({
+		session: { id: ME }, startSeq: 1, endSeq: 2,
+		events: [realEvent(1, JSON_SECRET), realEvent(3, JSON_SECRET)]
+	}),
+	"missing-target-event": () => ({
+		session: { id: ME }, startSeq: 1, endSeq: 3,
+		events: [realEvent(2, JSON_SECRET), realEvent(3, JSON_SECRET)]
+	})
+};
+
+for (const [mismatch, buildWindow] of Object.entries(windowMismatches)) {
+	test(`expand refuses ${mismatch} window mismatch without echoing content`, async () => {
+		const fixture = setup({ async readEvent() { return buildWindow(); } });
 		const result = await fixture.tools.get("recall_expand").execute({ seq: 1 }, { agent: AGENT });
 		assert.equal(result.ok, false);
 		assert.equal(result.error.code, "SESSION_QUERY_SCOPE_MISMATCH");

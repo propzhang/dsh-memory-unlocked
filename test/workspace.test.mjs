@@ -14,7 +14,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { apply } from "../lib/index.js";
-import { DEFAULT_CONFIG, findTrigger, isInjectedMessage } from "../lib/recall.js";
+import * as recallModule from "../lib/recall.js";
+import { DEFAULT_CONFIG, findTrigger, foldSkeleton, isInjectedMessage } from "../lib/recall.js";
 import { isSelfToolCallDoc } from "../lib/search.js";
 import { fakeCtx, fakeSessionQuery, sessionRecord, userMessage } from "./helpers.mjs";
 
@@ -71,20 +72,22 @@ test("★ 关键词检索:请求带 cwd 过滤器,扫描只解压同工作区、
 	assert.equal(JSON.stringify(value).includes(STRANGER), false, "★ 别的工作区的 id 不得出现在输出里");
 });
 
-test("★ recall_expand({sessionId: 同工作区会话}) 允许展开(校验用 id + cwd 两个子句 AND)", async () => {
+test("★ recall_expand({sessionId: 同工作区会话}) 允许展开(id-only 过滤 + 本地 cwd 归一化比较)", async () => {
 	const fake = fakeSessionQuery({
 		async filterSessions(filters) { fake.calls.filterSessions.push(filters); return [sessionRecord(SIBLING, { cwd: CWD })]; },
 		async readEvent(request) {
 			fake.calls.readEvent.push(request);
-			return { session: { id: request.sessionId }, inheritedEventCount: 0, startSeq: 5, endSeq: 5, target: null, events: [] };
+			return {
+				session: { id: request.sessionId }, inheritedEventCount: 0, startSeq: 5, endSeq: 5, target: { seq: 5 },
+				events: [{ seq: 5, type: "user/message", time: 1, surfaceOp: "append", data: { content: [{ type: "text", text: "五" }] } }]
+			};
 		}
 	});
 	const { tools } = setup({ sessionQuery: fake.sq });
 	const value = await tools.get("recall_expand").execute({ sessionId: SIBLING, seq: 5 }, { agent: AGENT });
 	assert.equal(value.ok, true, "同工作区的会话应当允许展开");
-	assert.deepEqual(fake.calls.filterSessions[0],
-		[{ kind: "id", values: [SIBLING] }, { kind: "cwd", values: [CWD] }],
-		"★ 判定必须同时限定 id 与 cwd");
+	assert.deepEqual(fake.calls.filterSessions[0], [{ kind: "id", values: [SIBLING] }],
+		"★ 宿主过滤器只按 id 取记录;cwd 由本地 normalizeWorkspacePath 比较(与扫描路径同一判据)");
 });
 
 test("★★ recall_expand({sessionId: 别的工作区}) → SESSION_OUT_OF_SCOPE,而且**一个字都不读**", async () => {
@@ -195,6 +198,8 @@ test("★★ 被挤掉的都是工具结果/注入文本时:不得输出空骨�
 	assert.equal(value.ok, true);
 	const text = value.published.text;
 	assert.ok(text.includes("没有可进入骨架的文本"), "★ 骨架为空时必须如实解释原因,不能只留一个空标题");
+	assert.ok(text.includes("可能都是工具结果"), "★ 文案准确:说明可能都是工具结果、todo/write、非 completed 的 turn/end 或宿主注入消息");
+	assert.equal(text.includes("它们都是工具结果或宿主注入消息"), false, "旧的'它们都是…'文案已更新");
 	assert.ok(text.includes("seq=10") && text.includes("seq=11"), "★ 要给出可 recall_expand 的 seq");
 	assert.equal(text.includes("工具输出正文"), false, "★ 工具结果正文仍不进骨架");
 });
@@ -302,15 +307,22 @@ test("★ 「被压缩掉的部分」同样要按文档 sessionId 复筛", async
  * ②c ★ 骨架:覆盖整个区间,而不是"取前 N 字符"
  * ------------------------------------------------------------------ */
 
-test("★★ 骨架必须覆盖【整个区间】:首条与末条用户消息都要在", async () => {
+test("★★ 骨架必须覆盖【整个区间】:首条与末条用户消息都要在;超预算折叠为仅用户消息", async () => {
 	// 回顾块可达数 MB,而发布预算 3000 字符 ⇒ 只发布**开头一小段**是不够的,
 	// 于是「永远只看得到开头」。骨架要覆盖首末,而不只是"不超过字符上限"。
-	const events = [];
-	for (let i = 0; i < 300; i += 1) {
-		events.push({ sessionId: ME, seq: 100 + i, type: "tool/call", time: 1000 + i, surface: "shadowed", text: `grep\n{"pattern":"p${i}"}` });
+	// 折叠夹具用**大量用户/助手消息**:tool/call 已不进骨架(真实恒 log-only)。
+	const events = [
+		{ sessionId: ME, seq: 13, type: "user/message", time: 10, surface: "shadowed", text: "第一条用户消息:读 plan.md" },
+		{ sessionId: ME, seq: 999, type: "user/message", time: 9000, surface: "shadowed", text: "最后一条用户消息:就这样" }
+	];
+	for (let i = 0; i < 23; i += 1) {
+		events.push({ sessionId: ME, seq: 100 + i, type: "user/message", time: 1000 + i, surface: "shadowed",
+			text: `中间第 ${i} 条用户消息,内容略长一些用于撑开逐条骨架` });
 	}
-	events.push({ sessionId: ME, seq: 13, type: "user/message", time: 10, surface: "shadowed", text: "第一条用户消息:读 plan.md" });
-	events.push({ sessionId: ME, seq: 999, type: "user/message", time: 9000, surface: "shadowed", text: "最后一条用户消息:就这样" });
+	for (let i = 0; i < 25; i += 1) {
+		events.push({ sessionId: ME, seq: 500 + i, type: "assistant/message", time: 5000 + i, surface: "shadowed",
+			text: `助手中间消息 ${i}:这段长文在折叠层应被省略` });
+	}
 	const fake = fakeSessionQuery({ async filterEvents() { return events; } });
 	const { tools } = setup({ sessionQuery: fake.sq, config: { maxInjectChars: 3000 } });
 	const value = await tools.get("recall_history").execute({}, { agent: AGENT });
@@ -320,10 +332,36 @@ test("★★ 骨架必须覆盖【整个区间】:首条与末条用户消息都
 	assert.ok(text.includes("最后一条用户消息"), "★★ 必须覆盖区间末尾");
 	assert.ok(text.includes("★ 区间首条用户消息 seq=13"), "★ 首条要带 seq 锚点(可直接 recall_expand)");
 	assert.ok(text.includes("★ 区间末条用户消息 seq=999"), "★ 末条也要带 seq 锚点");
-	// 骨架放不下时**折叠**(按用户消息分段),而不是把尾巴整段丢掉
-	assert.ok(text.includes("按用户消息分段"), "★ 超预算时应当折叠成'用户消息分段',而不是空桶刷屏");
-	assert.ok(text.includes("次工具调用"), "★ 每段要附该段的工具调用摘要");
+	// level 2:折叠为仅用户消息(助手长文省略),文案必须准确、不再承诺工具摘要
+	assert.ok(text.includes("按用户消息分段"), "★ 超预算时应当折叠成按用户消息分段,而不是把尾巴整段丢掉");
+	assert.ok(text.includes("只列用户消息"), "★ 折叠层文案准确:只列用户消息");
+	assert.equal(text.includes("次工具调用"), false, "★ 不再有工具调用摘要");
+	assert.equal(text.includes("工具调用摘要"), false, "★ 不再承诺工具摘要");
+	assert.equal(text.includes("助手中间消息"), false, "★ 折叠层省略助手长文");
+	assert.equal(text.includes("工具:"), false, "★ 骨架没有工具行");
 	assert.ok(text.length <= 3000, "★ 最终仍要在发布预算内(超出的部分由 publish 如实标注)");
+});
+
+test("★ 骨架 level 1(用户+助手全部):文案准确,工具结果/宿主注入不进骨架", async () => {
+	const events = [
+		{ sessionId: ME, seq: 1, type: "user/message", time: 1, surface: "shadowed", text: "用户的问题" },
+		{ sessionId: ME, seq: 2, type: "assistant/message", time: 2, surface: "shadowed", text: "助手回答第一行\n助手回答第二行不该出现" },
+		{ sessionId: ME, seq: 3, type: "tool/result", time: 3, surface: "shadowed", text: "工具结果正文不该进骨架" },
+		{ sessionId: ME, seq: 4, type: "user/message", time: 4, surface: "shadowed", text: "Current runtime context. 运行时噪声正文" }
+	];
+	const fake = fakeSessionQuery({ async filterEvents() { return events; } });
+	const { tools } = setup({ sessionQuery: fake.sq });
+	const value = await tools.get("recall_history").execute({}, { agent: AGENT });
+	assert.equal(value.ok, true);
+	const text = value.published.text;
+	assert.ok(text.includes("用户的问题"));
+	assert.ok(text.includes("助手回答第一行"), "★ level 1 包含助手消息");
+	assert.equal(text.includes("助手回答第二行"), false, "助手只取第一行");
+	assert.equal(text.includes("工具结果正文"), false, "工具结果不进骨架");
+	assert.equal(text.includes("运行时噪声正文"), false, "宿主注入不进骨架");
+	assert.equal(text.includes("工具:"), false, "★ 无工具行");
+	assert.ok(text.includes("只列用户消息与助手消息"), "★ level 1 文案准确:只列用户消息与助手消息");
+	assert.ok(text.includes("工具结果/宿主注入不进骨架"), "★ 文案明确工具结果/宿主注入不进骨架");
 });
 
 test("★ 宿主自产的运行时上下文不进骨架(噪声过滤)", async () => {
@@ -547,16 +585,16 @@ test("★★ 编造的词必须 0 命中:助手消息携带工具参数也算'�
 });
 
 /* ------------------------------------------------------------------ *
- * ★ 工具调用要带上结果(文档无 callId ⇒ 相邻配对)
+ * ★ 骨架诚实化(Option A):真实 surface 形状下无工具行/无结果摘要
  * ------------------------------------------------------------------ */
 
-test("★ ① 工具行要带上结果(相邻配对);没有结果要如实写", async () => {
+test("★ 真实形状:tool/call 恒 log-only、tool/result 在 shadowed ⇒ 骨架不产生工具行/结果摘要", async () => {
 	const events = [
 		{ sessionId: ME, seq: 1, type: "user/message", time: 1, surface: "shadowed", text: "第一条(会当锚点)" },
-		{ sessionId: ME, seq: 2, type: "tool/call", time: 2, surface: "shadowed", text: 'read\n{"file_path":"a.md"}' },
+		{ sessionId: ME, seq: 2, type: "tool/call", time: 2, surface: "log-only", text: 'read\n{"file_path":"a.md"}' },
 		{ sessionId: ME, seq: 3, type: "tool/result", time: 3, surface: "shadowed", text: "文件内容的第一行摘要" },
 		{ sessionId: ME, seq: 4, type: "user/message", time: 4, surface: "shadowed", text: "中间这条用户消息必须在正文里" },
-		{ sessionId: ME, seq: 5, type: "tool/call", time: 5, surface: "shadowed", text: 'grep\n{"pattern":"x"}' },
+		{ sessionId: ME, seq: 5, type: "tool/call", time: 5, surface: "log-only", text: 'grep\n{"pattern":"x"}' },
 		{ sessionId: ME, seq: 6, type: "user/message", time: 6, surface: "shadowed", text: "最后一条(会当锚点)" }
 	];
 	const fake = fakeSessionQuery({ async filterEvents() { return events; } });
@@ -564,12 +602,50 @@ test("★ ① 工具行要带上结果(相邻配对);没有结果要如实写", 
 	const value = await tools.get("recall_history").execute({}, { agent: AGENT });
 	assert.equal(value.ok, true);
 	const text = value.published.text;
-	assert.ok(text.includes("结果 seq=3"), "★ 工具调用必须带上它的结果(①的核心)");
-	assert.ok(text.includes("文件内容的第一行摘要"), "★ 结果要给摘要,否则等于没给");
-	assert.ok(text.includes("→ (无结果)"), "★ 没配对到结果时**如实写**,不能假装有");
-	// ★★ 密度检查:中间那条用户消息**只能从正文出现**(首末锚点是 seq 1 与 6),
-	//    它若消失,就说明结果摘要把"人都说了什么"挤掉了。
-	assert.ok(text.includes("中间这条用户消息必须在正文里"), "★★ 用户消息密度不得因为附加结果而下降");
+	// ★ Option A:tool/call 不在表层(shadowed 中 0 个),tool/result 在 shadowed 但骨架只收 user/assistant
+	assert.equal(text.includes("工具:"), false, "★ 不得再产出「工具:」行");
+	assert.equal(text.includes("→ (无结果)"), false, "★ 不得再有'无结果'配对假象");
+	assert.equal(text.includes("结果 seq=3"), false, "★ 不得再有结果摘要");
+	assert.equal(text.includes("文件内容的第一行摘要"), false, "★ 工具结果正文不进骨架");
+	assert.equal(text.includes("次工具调用"), false, "★ 不得声称每段附工具调用摘要");
+	assert.ok(text.includes("可见 0 条 / 被挤掉可恢复 4 条 / 不在表层(log-only)2 条"),
+		"★ 分类计数按真实 surface 统计(tool/call 恒 log-only)");
+	assert.ok(text.includes("中间这条用户消息必须在正文里"), "★★ 用户消息全部保留");
+	assert.ok(text.includes("★ 区间首条用户消息 seq=1") && text.includes("★ 区间末条用户消息 seq=6"));
+});
+
+test("★ foldSkeleton 分层:level 1 用户+助手全部 / level 2 仅用户 / level 3 等距抽样;死代码已删除", () => {
+	const entries = [
+		{ kind: "user", seq: 1, time: 1000, quote: "用户一", line: "seq=1 2026-01-01 00:00:00 用户:用户一" },
+		{ kind: "assistant", seq: 2, time: 2000, quote: "助手一", line: "seq=2 2026-01-01 00:00:00 助手:助手一" },
+		{ kind: "user", seq: 3, time: 3000, quote: "用户二", line: "seq=3 2026-01-01 00:00:00 用户:用户二" }
+	];
+	const perEntryLen = entries.map((entry) => entry.line).join("\n").length;
+	// ① 放得下 ⇒ 用户+助手逐条全部呈现
+	const all = foldSkeleton(entries, perEntryLen + 100);
+	assert.equal(all.level, 1);
+	assert.deepEqual(all.lines, entries.map((entry) => entry.line));
+	// ② 放不下全部、但用户行放得下 ⇒ 折叠为仅用户(助手省略,不再有工具分组)
+	const folded = foldSkeleton(entries, perEntryLen - 1);
+	assert.equal(folded.level, 2);
+	assert.equal(folded.lines.length, 2, "只保留两条用户行");
+	assert.ok(folded.lines.every((line) => line.includes("用户:")), "★ 折叠层只列用户消息");
+	assert.equal(folded.lines.some((line) => line.includes("助手:")), false, "★ 助手长文不进折叠摘要");
+	assert.equal(folded.lines.some((line) => line.includes("工具调用")), false, "★ 无工具分组/摘要");
+	// ③ 用户行仍放不下 ⇒ 等距抽样(level 3)
+	const sampled = foldSkeleton(entries, 10);
+	assert.equal(sampled.level, 3);
+	assert.ok(sampled.lines[0].includes("用户消息过多"), "抽样层文案");
+	assert.ok(sampled.lines.slice(1).every((line) => line.includes("用户:")), "抽样只取用户行");
+	// ④ excludeSeqs:区间首末锚点已印在正文之前的行不重复出现
+	const excluded = foldSkeleton(entries, 10000, new Set([1, 3]));
+	assert.equal(excluded.level, 1);
+	assert.deepEqual(excluded.lines, [entries[1].line]);
+	// ⑤ 死代码已删除(P0-5 Option A):不再导出配对/工具摘要常量
+	assert.equal("pairToolResults" in recallModule, false, "pairToolResults 必须删除");
+	assert.equal("SKELETON_TOOL_CHARS" in recallModule, false, "SKELETON_TOOL_CHARS 必须删除");
+	assert.equal("SKELETON_RESULT_CHARS" in recallModule, false, "SKELETON_RESULT_CHARS 必须删除");
+	assert.equal(recallModule.SKELETON_QUOTE_CHARS, 80, "用户引用长度常量保留");
 });
 
 /* ------------------------------------------------------------------ *
@@ -582,7 +658,7 @@ test("★ 没有目标事件时不印 `目标 seq=?`", async () => {
 			fake.calls.readEvent.push(request);
 			return {
 				session: { id: request.sessionId }, inheritedEventCount: 0, startSeq: 5, endSeq: 5, target: null,
-				events: [{ sessionId: request.sessionId, seq: 5, type: "user/message", time: 1, text: "x" }]
+				events: [{ seq: 5, type: "user/message", time: 1, surfaceOp: "append", data: { content: [{ type: "text", text: "x" }] } }]
 			};
 		}
 	});

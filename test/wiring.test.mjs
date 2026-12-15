@@ -10,7 +10,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EXPAND_DESCRIPTION, HISTORY_DESCRIPTION, apply, name, inject } from "../lib/index.js";
-import { DEFAULT_TRIGGERS, renderUnavailable } from "../lib/recall.js";
+import { DEFAULT_TRIGGERS, INJECTED_ID_PREFIX, renderUnavailable } from "../lib/recall.js";
 import { HISTORY_PREAMBLE, publish } from "../lib/publish.js";
 import { fakeCtx, fakeSessionQuery, sessionRecord, userMessage } from "./helpers.mjs";
 
@@ -90,6 +90,11 @@ function sqWithHit(seq = 42, id = "s1") {
 					bestMatch: { sessionId: id, seq, type: "assistant/message", time: 1000, surface: "current", snippet: "历史片段" }
 				}]
 			};
+		},
+		async filterEvents(sessionId, filters) {
+			// 索引命中必须能补读到完整语义事件才会被返回(实施后审计:不再保留未核对的定位)
+			const requestedSeq = Array.isArray(filters) && filters[0]?.kind === "seq" ? filters[0].from : seq;
+			return [{ sessionId, seq: requestedSeq, type: "assistant/message", time: 1000, surface: "current", text: "历史命中内容" }];
 		}
 	});
 }
@@ -131,6 +136,16 @@ test("★ 注册了 2 个工具 + 1 个命令 + 1 个 pre-step 监听器,且都�
 	assert.ok(listeners.has("agent/pre-step"), "自动回顾必须挂在 agent/pre-step 上");
 	assert.equal(effects.length, 4, "2 工具 + 1 命令 + 1 监听器都要可回收");
 	for (const label of effects) assert.match(label, /^memory-unlocked:/u);
+});
+
+test("★ apply() 返回 undefined(Cordis 4.2 effect 兼容);两个工具声明 host:'independent'", () => {
+	const { ctx, tools } = fakeCtx({ sessionQuery: sqWithHit().sq });
+	assert.equal(apply(ctx, {}), undefined,
+		"★ apply 不得返回 {config,guard}:Cordis 4.2 只在 new 路径忽略返回值,箭头函数会 Invalid effect");
+	for (const toolName of ["recall_history", "recall_expand"]) {
+		assert.equal(tools.get(toolName).host, "independent",
+			`★ ${toolName} 必须声明 host:'independent'(读 host 侧 sessionQuery,不依赖执行主机)`);
+	}
 });
 
 test("★ 没有 sessionQuery 时:工具返回'怎么修',不崩", async () => {
@@ -304,6 +319,8 @@ test("★ pre-step:触发词命中 → 注入一条克隆的 user 消息", async
 	assert.ok(injected.content[0].text.includes("范围:仅当前会话 s1"), "★ 注入块里也要写明范围");
 	assert.equal(injected.keepMe, true, "克隆来的必需字段必须保留");
 	assert.notEqual(injected.id, "m1", "id 必须换新");
+	assert.deepEqual(injected.source, { kind: "memory-unlocked", form: "recall" },
+		"★ 注入 source 是生产者自有 kind,不再冒充人类 user");
 	// 原始消息数组不能被就地修改
 	assert.equal(decision.messages.length, 1);
 	assert.equal(trigger.content[0].text, "大记忆恢复术 示例关键词");
@@ -351,7 +368,95 @@ test("★ pre-step 只看用户提交的输入(payload.messages),不看宿主塞
 	assert.equal(out2.messages.length, 4, "用户输入命中时必须注入");
 	assert.equal(out2.messages[3].keepMe, true, "★ 模板下标必须与 findTrigger 扫的数组同源(claimed[1],不是 decision[1])");
 	assert.ok(out2.messages[3].content[0].text.includes("<<<RECALL:"));
-	assert.equal(out2.messages[3].source.kind, "user", "注入消息的 source 必须是裸 user");
+	assert.deepEqual(out2.messages[3].source, { kind: "memory-unlocked", form: "recall" },
+		"★ 注入消息 source 是 {kind:'memory-unlocked', form:'recall'},不再冒充人类");
+});
+
+test("★★ pre-step:非人类 source 的触发词不注入(agent-message/goal/schedule/approval/tool-jobs 等)", async () => {
+	const { ctx, listeners } = fakeCtx({ sessionQuery: sqWithHit().sq });
+	apply(ctx, {});
+	const listener = listeners.get("agent/pre-step");
+	const nonHuman = [
+		["agent-message", "Agent lead sent a message: 大记忆恢复术 证书"],
+		["goal", "<goal_round>\nObjective: \"大记忆恢复术 证书\""],
+		["schedule", "[SCHEDULE REMINDER]\nThis is a scheduled message from the user\nreminder_prompt_json: \"大记忆恢复术 证书\""],
+		["user-approval", "The user changed the approval policy from \"a\" to \"b\". 大记忆恢复术 证书"],
+		["tool-jobs", "background job pwsh-0001 (pwsh: \"x\") finished. 大记忆恢复术 证书"],
+		["subagent-settled", "Background subagent audit-1 finished. 大记忆恢复术 证书"],
+		["runtime-context", "<system-reminder>\n大记忆恢复术 证书\n</system-reminder>"],
+		["time-context", "<system-reminder>\nTime sampled while preparing turn 1, step 1: 2026-12-15T10:00:00+08:00\n</system-reminder>"],
+		["skill-catalog", "<system-reminder>\nA skill is available. 大记忆恢复术 证书\n</system-reminder>"],
+		["repeat-tool-reminder", "Repeated tool call detected: 大记忆恢复术 证书"],
+		["tool-goal", "<goal_complete>\nObjective: \"大记忆恢复术 证书\""],
+		["user-question-reply", JSON.stringify({ kind: "answer_to_pending_question", answers: [{ answer: "大记忆恢复术 证书" }] })],
+		["ptc-mode", "<system-reminder>\nPTC 大记忆恢复术 证书\n</system-reminder>"],
+		["agent-instructions", "<system-reminder>\nInstructions from: AGENTS.md\n大记忆恢复术 证书\n</system-reminder>"],
+		["cordis-host-runner", "Cordis run pkg (run-1) completed successfully. 大记忆恢复术 证书"]
+	];
+	for (const [kind, text] of nonHuman) {
+		const message = { role: "user", content: [{ type: "text", text }], id: `nonhuman-${kind}`, source: { kind } };
+		const decision = { kind: "enter", messages: [message] };
+		const out = await listener({ agent: AGENT, turn: 10, step: 1, messages: decision.messages }, async () => decision);
+		assert.equal(out, decision, `★ source.kind=${kind} 的触发词不得注入(必须原样返回同一个 decision)`);
+		assert.equal(out.messages.length, 1);
+	}
+});
+
+test("★★ pre-step:人类 source 仍注入;混合批次只认人类(模板/下标取自人类);旧子代理无 rpcId 不触发", async () => {
+	const { ctx, listeners } = fakeCtx({ sessionQuery: sqWithHit().sq });
+	apply(ctx, {});
+	const listener = listeners.get("agent/pre-step");
+	// 人类 source(带 rpcId/clientTimeZone)触发;混合批次里非人类那条排在前
+	const human = userMessage("大记忆恢复术 证书", {
+		id: "h1", keepMe: true,
+		source: { kind: "user", rpcId: "r1", clientTimeZone: "Asia/Shanghai" }
+	});
+	const mixed = [
+		{ role: "user", content: [{ type: "text", text: "Agent lead sent a message: 大记忆恢复术 证书" }], id: "a1", source: { kind: "agent-message" } },
+		human
+	];
+	const decision = { kind: "enter", messages: mixed };
+	const out = await listener({ agent: AGENT, turn: 1, step: 1, messages: mixed }, async () => decision);
+	assert.equal(out.messages.length, 3, "人类那条触发 ⇒ 注入一条");
+	const injected = out.messages[2];
+	assert.equal(injected.keepMe, true, "★ 模板/下标取自人类消息(claimed[1]),不是非人类那条");
+	assert.deepEqual(injected.source, { kind: "memory-unlocked", form: "recall" });
+	assert.equal("rpcId" in injected.source, false, "★ 不复制人类 rpcId");
+	assert.equal("clientTimeZone" in injected, false, "★ 不复制人类 clientTimeZone");
+	assert.equal("rpcId" in injected, false);
+	// 混合批次:非人类含触发词、人类不带触发词 ⇒ 不注入
+	const none = {
+		kind: "enter",
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "The user changed the approval policy from \"a\" to \"b\". 大记忆恢复术" }], id: "ap1", source: { kind: "user-approval" } },
+			userMessage("今天聊聊别的")
+		]
+	};
+	const noOut = await listener({ agent: AGENT, turn: 2, step: 1, messages: none.messages }, async () => none);
+	assert.equal(noOut, none, "非人类触发不算,人类没触发 ⇒ 不注入");
+
+	// 旧 0.2.x 子代理任务书:origin=subagent + source:{kind:'user'} 无 rpcId ⇒ 不触发
+	const subAgent = { id: AGENT.id, session: { header: { id: AGENT.id, origin: "subagent" } } };
+	const oldTask = { kind: "enter", messages: [userMessage("大记忆恢复术 证书", { id: "old-task", source: { kind: "user" } })] };
+	const subOut = await listener({ agent: subAgent, turn: 3, step: 1, messages: oldTask.messages }, async () => oldTask);
+	assert.equal(subOut, oldTask, "★ 旧子代理任务书(source=user 无 rpcId)不得自动触发");
+	// 同一子代理会话里,带 rpcId 的人类输入仍触发
+	const humanInSub = { kind: "enter", messages: [userMessage("大记忆恢复术 证书", { id: "sub-human", source: { kind: "user", rpcId: "r2" } })] };
+	const subHumanOut = await listener({ agent: subAgent, turn: 4, step: 1, messages: humanInSub.messages }, async () => humanInSub);
+	assert.equal(subHumanOut.messages.length, 2, "★ 子代理会话里带 rpcId 的人类输入仍触发");
+	// 普通会话里无 rpcId 的 source=user 仍算人类
+	const plain = { kind: "enter", messages: [userMessage("大记忆恢复术 证书", { id: "plain-human", source: { kind: "user" } })] };
+	const plainOut = await listener({ agent: AGENT, turn: 5, step: 1, messages: plain.messages }, async () => plain);
+	assert.equal(plainOut.messages.length, 2, "普通会话无 rpcId 仍触发");
+});
+
+test("★ pre-step:旧注入块(id 前缀)含触发词也不会再次触发", async () => {
+	const { ctx, listeners } = fakeCtx({ sessionQuery: sqWithHit().sq });
+	apply(ctx, {});
+	const old = userMessage("大记忆恢复术 历史回顾", { id: `${INJECTED_ID_PREFIX}old`, source: { kind: "user" } });
+	const decision = { kind: "enter", messages: [old] };
+	const out = await listeners.get("agent/pre-step")({ agent: AGENT, turn: 1, step: 1, messages: decision.messages }, async () => decision);
+	assert.equal(out, decision, "自己的旧注入块不得被再次当成用户输入");
 });
 
 test("★ 遍历全部注册项:插件自产、模型可见的文本都不得含触发词", async () => {

@@ -317,3 +317,100 @@ test("★ /recall 从 invocation.agent 取范围;拿不到 agent 就失败(不�
 	assert.equal(empty.kind, "error");
 	assert.ok(empty.text.includes("用法"));
 });
+
+/* ------------------------------------------------------------------ *
+ * ⑦ P1-1:工作区判定的 cwd 归一化 / 取消不被吞
+ * ------------------------------------------------------------------ */
+
+test("★ recall_expand 的 cwd 判定:宿主只按 id 过滤;同一工作区的大小写/尾斜杠/分隔符变体放行", async () => {
+	const win32 = process.platform === "win32";
+	const cwd = win32 ? "C:\\work\\project" : "/work/project";
+	const agent = { id: ME, session: { header: { id: ME, cwd } } };
+	const variants = win32
+		? ["c:/WORK/PROJECT/", "C:\\Work\\Project", "C:/work/project/"]
+		: ["/work/project/"];
+	for (const variant of variants) {
+		const fake = fakeSessionQuery({
+			async filterSessions(filters) {
+				fake.calls.filterSessions.push(filters);
+				return [sessionRecord(OTHER, { cwd: variant })];
+			},
+			async readEvent(request) {
+				return {
+					session: { id: request.sessionId }, inheritedEventCount: 0, startSeq: 1, endSeq: 1, target: { seq: 1 },
+					events: [{ seq: 1, type: "user/message", time: 1, surfaceOp: "append", data: { content: [{ type: "text", text: "x" }] } }]
+				};
+			}
+		});
+		const { ctx, tools } = fakeCtx({ sessionQuery: fake.sq });
+		apply(ctx, {});
+		const value = await tools.get("recall_expand").execute({ sessionId: OTHER, seq: 1 }, { agent });
+		assert.equal(value.ok, true, `同一工作区的路径变体应放行(${variant})`);
+		assert.deepEqual(fake.calls.filterSessions[0], [{ kind: "id", values: [OTHER] }],
+			"★ 宿主过滤器只按 id 取记录;cwd 由本地 normalizeWorkspacePath 比较");
+	}
+	// 真正不同的目录必须拒绝(且一个字都不读)
+	const denied = fakeSessionQuery({
+		async filterSessions() { return [sessionRecord(OTHER, { cwd: win32 ? "C:\\work\\other" : "/work/other" })]; }
+	});
+	const second = fakeCtx({ sessionQuery: denied.sq });
+	apply(second.ctx, {});
+	const refused = await second.tools.get("recall_expand").execute({ sessionId: OTHER, seq: 1 }, { agent });
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "SESSION_OUT_OF_SCOPE");
+	assert.equal(denied.calls.readEvent.length, 0, "★ 拒绝发生在任何读取之前");
+	if (!win32) {
+		// POSIX:大小写敏感,不同大小写目录不得被折叠成同一工作区(否则会跨目录)
+		const caseDenied = fakeSessionQuery({
+			async filterSessions() { return [sessionRecord(OTHER, { cwd: "/Work/Project" })]; }
+		});
+		const third = fakeCtx({ sessionQuery: caseDenied.sq });
+		apply(third.ctx, {});
+		const caseRefused = await third.tools.get("recall_expand").execute({ sessionId: OTHER, seq: 1 }, { agent });
+		assert.equal(caseRefused.ok, false);
+		assert.equal(caseRefused.error.code, "SESSION_OUT_OF_SCOPE");
+	}
+});
+
+test("★ recall_expand 的范围查询遇到取消:不得吞成 SESSION_OUT_OF_SCOPE", async () => {
+	const agent = { id: ME, session: { header: { id: ME, cwd: "C:\\work" } } };
+	// ① filterSessions 在取消时抛 AbortError ⇒ 必须重抛,不能返回 false 冒充"范围外"
+	const controller = new AbortController();
+	const aborted = fakeSessionQuery({
+		async filterSessions() {
+			controller.abort();
+			const error = new Error("synthetic abort");
+			error.name = "AbortError";
+			throw error;
+		}
+	});
+	const first = fakeCtx({ sessionQuery: aborted.sq });
+	apply(first.ctx, {});
+	const value = await first.tools.get("recall_expand").execute(
+		{ sessionId: OTHER, seq: 1 },
+		{ agent, signal: controller.signal }
+	);
+	assert.equal(value.ok, false);
+	assert.notEqual(value.error.code, "SESSION_OUT_OF_SCOPE", "★ 中止不是'范围外'");
+	assert.equal(value.error.code, "SESSION_QUERY_CANCELLED", "★ 取消应如实报 SESSION_QUERY_CANCELLED");
+	assert.equal(aborted.calls.readEvent.length, 0, "取消后不得继续读取");
+	assert.equal(JSON.stringify(value).includes("synthetic abort"), false, "★ 取消原因(signal.reason 类调用方数据)不得进发布文本");
+
+	// ② filterSessions 忽略取消仍返回匹配记录 ⇒ 后续 budget 检查必须报取消,而不是继续读
+	const delayed = new AbortController();
+	const late = fakeSessionQuery({
+		async filterSessions() {
+			delayed.abort();
+			return [sessionRecord(OTHER, { cwd: "C:\\work" })];
+		}
+	});
+	const second = fakeCtx({ sessionQuery: late.sq });
+	apply(second.ctx, {});
+	const value2 = await second.tools.get("recall_expand").execute(
+		{ sessionId: OTHER, seq: 1 },
+		{ agent, signal: delayed.signal }
+	);
+	assert.equal(value2.ok, false);
+	assert.equal(value2.error.code, "SESSION_QUERY_CANCELLED");
+	assert.equal(late.calls.readEvent.length, 0);
+});

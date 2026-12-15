@@ -55,7 +55,7 @@ function compactedValue(docs, extra = {}) {
 	};
 }
 
-test("同步/异步骨架对同一输入逐字一致", async () => {
+test("同步/异步骨架对同一输入逐字一致;旧 shadowed 工具事件不产出工具行", async () => {
 	const docs = shadowedDocs(12);
 	docs.push({ sessionId: ME, seq: 100, type: "tool/call", time: 2000, surface: "shadowed", text: 'grep\n{"pattern":"x"}' });
 	docs.push({ sessionId: ME, seq: 101, type: "tool/result", time: 2001, surface: "shadowed", text: "文件内容摘要" });
@@ -65,6 +65,12 @@ test("同步/异步骨架对同一输入逐字一致", async () => {
 	assert.equal(asyncBody, sync);
 	assert.ok(sync.includes("★ 区间首条用户消息"));
 	assert.ok(sync.includes("★ 区间末条用户消息"));
+	// ★ Option A:即使旧日志/合成数据里出现 shadowed 的 tool/call / tool/result,
+	//   骨架也只收 user/assistant —— 不得出现工具行、结果摘要或配对假象。
+	for (const forbidden of ["工具:", "结果 seq=", "→ (无结果)", "次工具调用", "文件内容摘要"]) {
+		assert.equal(sync.includes(forbidden), false, `★ 骨架不得包含「${forbidden}」`);
+	}
+	assert.ok(sync.includes("被挤掉可恢复 14 条"), "★ 分类计数仍按 shadowed 文档总数");
 });
 
 test("条数上界对同步通道同样生效:正常渲染器只渲染确定性子集", () => {
@@ -88,7 +94,7 @@ test("条数上界对同步通道同样生效:正常渲染器只渲染确定性�
 	assert.deepEqual(dupes, [], `重复的 seq:${dupes.join(",")}`);
 });
 
-test("区间覆盖残余:level=4 抽样文案只能说“首末消息锚点”,不得声称区间首末", async () => {
+test("区间覆盖残余:level=3 抽样文案只能说“首末消息锚点”,不得声称区间首末", async () => {
 	// 前 5000 条用户 + 中间 30 条用户 + 末 70 条助手 = 5100 条。
 	// 前缀吃满 5000 条;尾窗 64 条全部落在末 70 条助手里 ⇒
 	// 真正的末条用户 seq=5030 **没有**被准入,只能把本次已展开的 seq=5000 当末条。
@@ -107,7 +113,7 @@ test("区间覆盖残余:level=4 抽样文案只能说“首末消息锚点”,�
 	const body = await renderCompactedBodyAsync(compactedValue(docs), { budget });
 	assert.equal(budget.stats().docs, 5064, "★ 5000 前缀 + 64 尾窗 = 5064");
 	assert.ok(body.includes("本次只展开了区间内 5064/5100"), body.slice(0, 400));
-	assert.ok(body.includes("以下是**抽样骨架**"), "必须走到 level=4");
+	assert.ok(body.includes("以下是**抽样骨架**"), "必须走到 level=3");
 	assert.ok(body.includes("★ 本次已展开的末条用户消息 seq=5000"),
 		"★ 实际末条用户 seq=5030 未准入,只能把本次已展开的 seq=5000 当末条");
 	assert.equal(body.includes("seq=5030"), false, "未准入的末条用户不得凭空出现");
@@ -160,30 +166,26 @@ test("源字符上界:超界整条跳过(绝不裁切原文),并如实标注原�
 	assert.ok(labelBody.includes("只覆盖上面已展开的这部分候选"), "必须说明骨架只覆盖已展开子集");
 });
 
-test("工具调用的配对结果正文也计入源字符上界(否则可绕过上界)", async () => {
-	// 三条 tool/call:call 本身很小,但配对的 tool/result 各 200 字符。
-	// 若只计 call 的长度,三条都会被准入 ⇒ 完整脱敏量是上界的很多倍。
-	const docs = [1, 2, 3].map((index) => ({
-		sessionId: ME,
-		seq: index * 2,
-		type: "tool/call",
-		time: index,
-		surface: "shadowed",
-		text: `read\n{"file_path":"f${index}.md"}`
-	}));
-	const results = [1, 2, 3].map((index) => ({
-		sessionId: ME,
-		seq: index * 2 + 1,
-		type: "tool/result",
-		time: index,
-		surface: "shadowed",
-		text: "结果".repeat(100)
-	}));
-	const all = [...docs, ...results].sort((a, b) => a.seq - b.seq);
-	const budget = createBudget({ maxDocs: 100, maxSourceChars: 300, now: () => 0 });
-	const body = await renderCompactedBodyAsync(compactedValue(all), { budget });
-	assert.ok(body.includes("本次只展开了区间内 1/3"), body.slice(0, 300));
-	assert.ok(body.includes("300 源字符上限"));
+test("★ 工具结果/结构事件不占候选额度与源字符额度(不再有工具配对 extraChars)", async () => {
+	// 旧实现把 tool/call 的配对 tool/result 正文计入源字符;现在骨架候选只有
+	// user/assistant ⇒ 巨大的 tool/result、tool/call 既不占条数也不占源字符额度。
+	const hugeResult = "结果".repeat(5000);
+	const docs = [
+		{ sessionId: ME, seq: 1, type: "tool/call", time: 1, surface: "shadowed", text: 'read\n{"file_path":"f.md"}' },
+		{ sessionId: ME, seq: 2, type: "tool/result", time: 2, surface: "shadowed", text: hugeResult },
+		{ sessionId: ME, seq: 3, type: "user/message", time: 3, surface: "shadowed", text: "真正的用户消息一" },
+		{ sessionId: ME, seq: 4, type: "assistant/message", time: 4, surface: "shadowed", text: "助手消息" },
+		{ sessionId: ME, seq: 5, type: "user/message", time: 5, surface: "shadowed", text: "真正的用户消息二" }
+	];
+	const budget = createBudget({ maxDocs: 100, maxSourceChars: 30, now: () => 0 });
+	const body = await renderCompactedBodyAsync(compactedValue(docs), { budget });
+	const expectedChars = "真正的用户消息一".length + "助手消息".length + "真正的用户消息二".length;
+	assert.equal(budget.stats().docs, 3, "★ 只准入 user/assistant 候选;工具结果不占条数");
+	assert.equal(budget.stats().chars, expectedChars, "★ 源字符只计候选正文;巨大工具结果不占额度");
+	assert.equal(body.includes("本次只展开了区间内"), false, "★ 候选应全部准入,不因工具结果触界");
+	assert.ok(body.includes("真正的用户消息一") && body.includes("真正的用户消息二") && body.includes("助手消息"));
+	assert.equal(body.includes("工具:"), false, "★ 无工具行");
+	assert.equal(body.includes("结果".repeat(10)), false, "★ 工具结果正文不进骨架");
 });
 
 test("取消发生在让出时:优雅收尾、标注'本轮已取消',不抛错", async () => {
@@ -354,7 +356,8 @@ test("取消与让出:展开异步入口接预算/批间让出,取消后不再�
 test("取消与让出生产路径:recall_expand 在批间让出后响应取消,并如实标注未完成", async () => {
 	const controller = new AbortController();
 	const events = Array.from({ length: 20 }, (_, index) => ({
-		seq: index + 1, type: "user/message", time: index, text: `生产事件${index}`
+		seq: index + 1, type: "user/message", time: index, surfaceOp: "append",
+		data: { content: [{ type: "text", text: `生产事件${index}` }] }
 	}));
 	const { sq } = fakeSessionQuery({
 		async readEvent(request) {

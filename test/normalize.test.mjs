@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import {
 	clampInt,
 	extractText,
+	isSubagentHeader,
 	normalizeEventWindow,
 	normalizeSearchHit,
 	normalizeSessionRecord,
@@ -94,6 +95,44 @@ test("normalizeSessionRecord 只为需要的字段建新对象", () => {
 	});
 });
 
+test("★ isSubagentHeader:origin 权威;origin 缺省时仅 delegationDepth>0 兜底;side/rewind 不误判", () => {
+	// ① origin 明确是 subagent(即使 depth 0/缺省)⇒ 子代理
+	assert.equal(isSubagentHeader({ origin: "subagent" }), true);
+	assert.equal(isSubagentHeader({ origin: "subagent", delegationDepth: 0 }), true);
+	// ② SQLite rowHeader 丢 origin 但保留 delegationDepth>0 ⇒ 子代理兜底
+	assert.equal(isSubagentHeader({ delegationDepth: 1 }), true);
+	assert.equal(isSubagentHeader({ delegationDepth: 2 }), true);
+	assert.equal(isSubagentHeader({ origin: undefined, delegationDepth: 1 }), true);
+	// ③ origin 明确存在但不是 subagent ⇒ **不**看 depth(side/rewind 保留)
+	assert.equal(isSubagentHeader({ origin: "side" }), false);
+	assert.equal(isSubagentHeader({ origin: "side", delegationDepth: 0 }), false);
+	assert.equal(isSubagentHeader({ origin: "side", delegationDepth: 2 }), false, "origin 非 subagent 时不得用 depth 兜底");
+	assert.equal(isSubagentHeader({ origin: "rewind" }), false);
+	assert.equal(isSubagentHeader({ origin: "rewind", delegationDepth: 0 }), false);
+	// ④ 无 origin 且 depth 0/缺省/非法 ⇒ 不是子代理
+	assert.equal(isSubagentHeader({ delegationDepth: 0 }), false);
+	assert.equal(isSubagentHeader({ delegationDepth: "1" }), false);
+	assert.equal(isSubagentHeader({ delegationDepth: Number.NaN }), false);
+	assert.equal(isSubagentHeader({}), false);
+	// ⑤ 非对象输入不炸
+	for (const bad of [undefined, null, 42, "subagent", []]) {
+		assert.equal(isSubagentHeader(bad), false, `输入 ${JSON.stringify(bad) ?? String(bad)} 应为 false`);
+	}
+});
+
+test("normalizeSessionRecord:输出字段形状不变;depth 兜底也映射到 isSubagent", () => {
+	const byDepth = normalizeSessionRecord({ header: { id: "s", cwd: "C:\\x", createdAt: 5, delegationDepth: 1 }, live: false, persisted: true });
+	assert.deepEqual(byDepth, {
+		sessionId: "s", cwd: "C:\\x", createdAt: 5, parentSession: null, isSubagent: true, live: false, persisted: true
+	});
+	// side/rewind 保留为非子代理(不会被工作区扫描误排)
+	for (const origin of ["side", "rewind"]) {
+		const kept = normalizeSessionRecord({ header: { id: "s", origin, delegationDepth: 0 }, live: true, persisted: false });
+		assert.equal(kept.isSubagent, false, `${origin} 不是子代理`);
+		assert.equal("delegationDepth" in kept, false, "输出字段形状不变(不新增字段)");
+	}
+});
+
 test("extractText:三种事件形状都能取到文本", () => {
 	// user/message:消息就在 data 上
 	assert.equal(extractText({ type: "user/message", data: { role: "user", content: [{ type: "text", text: "你好" }] } }), "你好");
@@ -111,15 +150,16 @@ test("extractText:三种事件形状都能取到文本", () => {
 });
 
 test("normalizeEventWindow 把 readEvent 的窗口拍平(含 startSeq/endSeq)", () => {
+	// 真实 SessionEvent 形状:顶层无 sessionId / surface,带 surfaceOp;消息在 data 里。
 	const window = {
 		session: { id: "s1" },
 		inheritedEventCount: 2,
 		startSeq: 5,
 		endSeq: 7,
 		events: [
-			{ sessionId: "s1", seq: 5, type: "user/message", time: 10, surface: "current", data: { content: [{ type: "text", text: "五" }] } },
-			{ sessionId: "s1", seq: 6, type: "assistant/message", time: 11, surface: "current", data: { message: { content: [{ type: "text", text: "六" }] } } },
-			{ sessionId: "s1", seq: 7, type: "user/message", time: 12, surface: "current", data: { content: [{ type: "text", text: "七" }] } }
+			{ seq: 5, type: "user/message", time: 10, surfaceOp: "append", data: { content: [{ type: "text", text: "五" }] } },
+			{ seq: 6, type: "assistant/message", time: 11, surfaceOp: "append", data: { message: { content: [{ type: "text", text: "六" }] } } },
+			{ seq: 7, type: "user/message", time: 12, surfaceOp: "append", data: { content: [{ type: "text", text: "七" }] } }
 		]
 	};
 	const flat = normalizeEventWindow(window);

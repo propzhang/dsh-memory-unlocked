@@ -6,9 +6,43 @@
  * 显式写出来 —— 接线层测试的价值就在这里。
  */
 
-/** 造一条用户消息。 */
+/**
+ * 消息 id 计数器。
+ *
+ * 真实 `UserMessage` 必带 `id` 与 `source`(DSH 0.2.x/0.3.x 的加载校验强制),
+ * 而 `findTrigger` 现在只认 `source.kind === "user"`。helper 统一补齐,
+ * 旧测试里"人类消息"的语义才与生产一致;需要畸形/非人类 source 的用例用
+ * `sourcedMessage` / `noSourceMessage` 或显式 `extra` 覆盖。
+ */
+let messageSequence = 0;
+
+/** 造一条人类提交的用户消息(默认带 `id` 与 `source:{kind:"user"}`;`extra` 可覆盖)。 */
 export function userMessage(text, extra = {}) {
-	return { role: "user", content: [{ type: "text", text }], ...extra };
+	messageSequence += 1;
+	return {
+		role: "user",
+		content: [{ type: "text", text }],
+		id: `user-message-${messageSequence}`,
+		source: { kind: "user" },
+		...extra
+	};
+}
+
+/** 造一条指定 `source` 的用户消息(非人类来源 / 畸形 source 矩阵用)。 */
+export function sourcedMessage(text, source, extra = {}) {
+	return userMessage(text, { ...extra, source });
+}
+
+/** 造一条**缺省 `source`** 的 user 消息(旧日志 / 畸形输入;严格判据下不算人类)。 */
+export function noSourceMessage(text, extra = {}) {
+	messageSequence += 1;
+	const { source: _ignored, ...rest } = extra;
+	return {
+		role: "user",
+		content: [{ type: "text", text }],
+		id: `user-message-nosource-${messageSequence}`,
+		...rest
+	};
 }
 
 /** 造一个会话记录(官方 SessionRecord 形状)。 */
@@ -43,9 +77,26 @@ export function fakeSessionQuery(overrides = {}) {
 			calls.filterEvents.push({ sessionId, filters });
 			return [];
 		},
+		// ★ 默认窗口必须**与请求自洽**(真实 SessionEvent 形状:无 sessionId/surface,
+		//   带 surfaceOp;窗口含目标 seq)。`expandAt` 会校验窗口一致性,
+		//   不自洽的默认夹具会让"只想测信号透传"的用例悄悄走成 SCOPE_MISMATCH。
 		async readEvent(request) {
 			calls.readEvent.push(request);
-			return { session: { id: request.sessionId }, inheritedEventCount: 0, startSeq: 0, endSeq: 0, target: null, events: [] };
+			const seq = Number.isInteger(request?.seq) && request.seq >= 0 ? request.seq : 1;
+			return {
+				session: { id: request?.sessionId },
+				inheritedEventCount: 0,
+				startSeq: seq,
+				endSeq: seq,
+				target: { seq },
+				events: [{
+					seq,
+					type: "user/message",
+					time: 1,
+					surfaceOp: "append",
+					data: { content: [{ type: "text", text: "默认窗口事件" }] }
+				}]
+			};
 		},
 		async readSurface(sessionId) {
 			calls.readSurface.push(sessionId);

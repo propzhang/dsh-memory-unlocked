@@ -117,7 +117,7 @@ export function fakeSessionQuery(overrides = {}) {
  *   `ctx.cwd` 在生产宿主的 ctx 上也不存在(cwd 是 `SessionHeader` 的字段)。
  *   保留参数只是免得改一堆只传不改的调用点。
  */
-export function fakeCtx({ sessionQuery, cwd } = {}) {
+export function fakeCtx({ sessionQuery, sessionSearch, cwd } = {}) {
 	const tools = new Map();
 	const commands = [];
 	const listeners = new Map();
@@ -142,6 +142,7 @@ export function fakeCtx({ sessionQuery, cwd } = {}) {
 		get(name) {
 			if (name === "commands") return commandsService;
 			if (name === "sessionQuery") return sessionQuery;
+			if (name === "sessionSearch") return sessionSearch;
 			return undefined;
 		},
 		on(event, handler) {

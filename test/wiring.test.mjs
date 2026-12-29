@@ -111,7 +111,7 @@ test("插件元信息:name / inject / 工具描述 ≤500 字符,且★写明范
 	// ★ 部署里索引可能被关闭 ⇒ 默认走扫描,扫描就是按时间倒序。
 	//   不能断言 `includes("不是按时间")` —— 那会把"索引规则"当成唯一规则;
 	//   描述里那句"别把第一条当成最近的"在扫描模式下恰恰是**错的**(扫描首条就是最近的)。
-	assert.ok(HISTORY_DESCRIPTION.includes("默认走扫描"), "★ 默认路径(扫描兜底)必须写在描述里");
+	assert.ok(HISTORY_DESCRIPTION.includes("走扫描兜底"), "★ 扫描兜底路径必须写在描述里");
 	assert.ok(HISTORY_DESCRIPTION.includes("按时间倒序"), "★ 扫描模式的真相:第一条就是最近的");
 	assert.ok(HISTORY_DESCRIPTION.includes("match_count"), "索引可用时的规则也要说清");
 	assert.ok(HISTORY_DESCRIPTION.indexOf("不是按时间") > HISTORY_DESCRIPTION.indexOf("索引"),

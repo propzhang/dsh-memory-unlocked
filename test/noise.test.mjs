@@ -126,7 +126,10 @@ const INJECTED_CASES = [
 	["旧前缀 goal_round", '<goal_round> Objective: "在示例机器上完成一项示例任务…"'],
 	// 旧 0.2.x 任务书:前缀 "You are "/"Agent Teams" 已删,但特征词组合仍捕获
 	["旧任务书 特征词", "You are an independent verifier. Use team_task_ and respect the contextWindow budget."],
-	["旧任务书 Agent Teams 特征词", "Agent Teams are enabled. Use spawn_teammate and team_task_ tools; contextWindow is shared."]
+	["旧任务书 Agent Teams 特征词", "Agent Teams are enabled. Use spawn_teammate and team_task_ tools; contextWindow is shared."],
+	// 0.4 默认检查点若未来省略前言,完整成对裸块仍必须排除
+	["0.4 无前言裸 recent-messages 块", "<recent-messages>\n[User] hi\n</recent-messages>"],
+	["0.4 无前言裸 compacted-summary 块", "<compacted-summary>\n摘要\n</compacted-summary>"]
 ];
 
 test("★★ 正向噪声规则表:DSH 0.2.x/0.3.0 注入文案必须全部判为'不是人说的'", () => {
@@ -154,6 +157,8 @@ const HUMAN_CASES = [
 	["skill_content 引用", '<skill_content name="x"> — what does this tag mean?'],
 	["Referenced sessions 标题", "## Referenced sessions"],
 	["Referenced sessions 笔记", "## Referenced sessions\n\nI wrote this heading in my notes; here is the table."],
+	["讨论 agent-preset/invalid 报错", "I saw agent-preset/invalid: workflow-ptc in my log — what does it mean?"],
+	["句中引用完整 recent-messages 块", "我在笔记里写 <recent-messages>\n[User] 引用\n</recent-messages> 这段，帮我看看。"],
 	["AGENTS.md 粘贴", "Instructions from: AGENTS.md — I pasted this from my repo."],
 	["cwd 变更散文", "The working directory changed from D:\\old to D:\\new, so I lost my place."],
 	["approval 变更散文", "The user changed the approval policy in my settings — should I restart?"],

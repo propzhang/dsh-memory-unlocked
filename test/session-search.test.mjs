@@ -1206,3 +1206,30 @@ test("★ A1(单会话):searchSession 返回条数超过 limit 且 hasMore:false
 	const body = renderHistoryBody({ ...out, query: "证书", sessionId: ME, scope: { sessionId: ME } });
 	assert.ok(body.includes("本会话还有更多匹配事件未列出"));
 });
+
+test("★ 丢弃原因(回退):索引命中全被丢弃并回退扫描时保留丢弃原因与兜底提示", async () => {
+	const { service } = fakeSessionSearch({
+		onStream: () => streamFrames(
+			{ type: "matches", items: [sessionHit(ME, 30, { field: "prompt" })] },
+			{ type: "done", hasMore: false, complete: true }
+		)
+	});
+	const docs = [
+		doc(ME, 30, CHECKPOINT_0_4, { type: "user/message" }),
+		doc(ME, 38, "证书 真人更早", { type: "user/message", time: 1038 })
+	];
+	const { sq } = fakeSessionQuery({
+		async listSessions() { return [sessionRecord(ME, { cwd: CWD })]; },
+		async filterEvents(sessionId, filters) {
+			const seq = filters?.[0]?.kind === "seq" ? filters[0].from : undefined;
+			return docs.filter((entry) => entry.sessionId === sessionId
+				&& (seq === undefined || entry.seq === seq)
+				&& (seq !== undefined || entry.seq === 30 || entry.seq === 38));
+		}
+	});
+	const out = await searchCorpus(sq, { query: "证书", limit: 5 }, { config: CONFIG, sessionId: ME, cwd: CWD, sessionSearch: service });
+	assert.equal(out.mode, "scan");
+	assert.deepEqual(out.hits.map((hit) => hit.seq), [38]);
+	assert.ok(out.degraded.includes("部分索引命中已丢弃(宿主注入)"), out.degraded);
+	assert.ok(out.degraded.includes("索引没有可用命中"), out.degraded);
+});

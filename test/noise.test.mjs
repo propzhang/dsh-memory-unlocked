@@ -196,13 +196,13 @@ test("★★ user-question-reply:真人回答内含模型提问的特征词也�
 		kind: "answer_to_pending_question",
 		tool: "ask_user_question",
 		callId: "c1",
-		questions: [{ id: "q1", question: "Change the approval policy and contextWindow?" }],
+		questions: [{ id: "q1", question: "Change the DSH file policy and contextWindow?" }],
 		answers: [{ id: "q1", answer: "yes" }]
 	});
-	assert.equal(isInjectedMessage(realShape), false, "★ 即使含 approval policy + contextWindow 也保留");
+	assert.equal(isInjectedMessage(realShape), false, "★ 即使含 DSH file policy + contextWindow 两个特征词也保留");
 	// 空白变体也按结构豁免
 	assert.equal(
-		isInjectedMessage('{ "kind" : "answer_to_pending_question", "questions": ["approval policy", "contextWindow"] }'),
+		isInjectedMessage('{ "kind" : "answer_to_pending_question", "questions": ["DSH file policy", "contextWindow"] }'),
 		false
 	);
 	// 不是 answer_to_pending_question 的普通 JSON,达到两个特征词仍会被过滤(避免豁免过宽)

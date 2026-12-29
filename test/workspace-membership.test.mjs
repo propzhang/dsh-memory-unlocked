@@ -726,3 +726,139 @@ test("工具描述:范围表述同步为 0.4 工作区成员/创建目录回退/
 	assert.ok(EXPAND_DESCRIPTION.includes("未归属时按创建目录"));
 	assert.ok(EXPAND_DESCRIPTION.includes("当前工作区"));
 });
+
+/* ------------------------------------------------------------------ *
+ * ⑦ 审计补充:Workspace.getSessionHeaders 过滤非当前子代理成员
+ * ------------------------------------------------------------------ */
+
+/** 带 headers 的 0.4 Workspace 假对象(账本含子代理成员)。 */
+function workspaceWithHeaders({ headersThrows = false } = {}) {
+	return {
+		id: "ws-1",
+		sessionIds: [ME, MEMBER, SUB_MEMBER, "sess-legacy-subagent"],
+		getSessionHeaders() {
+			if (headersThrows) throw new Error("headers boom");
+			return [
+				{ id: ME, cwd: CWD },
+				{ id: MEMBER, cwd: OTHER_CWD },
+				{ id: SUB_MEMBER, cwd: OTHER_CWD, origin: "subagent" },
+				// 旧形态:origin 缺失 + delegationDepth>0,isSubagentHeader 认它是子代理
+				{ id: "sess-legacy-subagent", cwd: CWD, delegationDepth: 1 }
+			];
+		}
+	};
+}
+
+test("★ resolveScope:用 getSessionHeaders 排除非当前子代理成员;当前子代理保留;headers 异常回退原始成员", () => {
+	const scope = resolveScope(AGENT, fakeRegistry({ [ME]: workspaceWithHeaders() }));
+	assert.deepEqual(scope.workspaceSessionIds, [ME, MEMBER], "★ 可识别子代理成员不在范围/请求内");
+	assert.equal(
+		scopeText(scope, ME),
+		`当前工作区 ${CWD}（0.4 工作区成员 2 个会话）`,
+		"★ 范围行计数只算可检索成员"
+	);
+
+	const currentSub = resolveScope(AGENT_SUB, fakeRegistry({
+		[ME]: {
+			sessionIds: [ME, MEMBER, SUB_MEMBER],
+			getSessionHeaders: () => [
+				{ id: ME, cwd: CWD, origin: "subagent" },
+				{ id: MEMBER, cwd: OTHER_CWD },
+				{ id: SUB_MEMBER, cwd: OTHER_CWD, origin: "subagent" }
+			]
+		}
+	}));
+	assert.deepEqual(currentSub.workspaceSessionIds, [ME, MEMBER], "★ 当前会话自己是子代理时仍保留");
+	assert.equal(currentSub.isSubagent, true);
+
+	const headersBroken = resolveScope(AGENT, fakeRegistry({ [ME]: workspaceWithHeaders({ headersThrows: true }) }));
+	assert.deepEqual(headersBroken.workspaceSessionIds, [ME, MEMBER, SUB_MEMBER, "sess-legacy-subagent"],
+		"headers 抛错时退回账本原始成员,不丢成员也不崩");
+});
+
+test("★ 成员含子代理:索引请求/本地复筛/扫描/旧索引一致排除非当前子代理(含旧 delegationDepth 形态)", async () => {
+	const registry = fakeRegistry({ [ME]: workspaceWithHeaders() });
+	const scope = resolveScope(AGENT, registry);
+	assert.deepEqual(scope.workspaceSessionIds, [ME, MEMBER]);
+	const docs = [
+		doc(ME, 1), doc(MEMBER, 2), doc(SUB_MEMBER, 3), doc("sess-legacy-subagent", 4), doc(SAME_CWD_OTHER, 5)
+	];
+
+	// 0.4 索引(敌意 provider 把被排除的子代理成员也塞回来,本地按成员集拒绝)
+	{
+		const { service, calls } = fakeSessionSearch({
+			onSearch: () => ({
+				items: [
+					sessionHit(ME, 1), sessionHit(MEMBER, 2, { cwd: OTHER_CWD }),
+					sessionHit(SUB_MEMBER, 3, { cwd: OTHER_CWD }), sessionHit("sess-legacy-subagent", 4, { cwd: CWD }),
+					sessionHit(SAME_CWD_OTHER, 5, { cwd: CWD })
+				],
+				hasMore: false,
+				complete: true
+			})
+		});
+		const { sq } = sqWithDocs(docs);
+		const out = await searchCorpus(sq, { query: "证书", limit: 5 }, {
+			config: CONFIG, sessionId: scope.sessionId, cwd: scope.cwd,
+			workspaceSessionIds: scope.workspaceSessionIds, sessionSearch: service
+		});
+		assert.equal(out.mode, "index");
+		assert.deepEqual(calls.search[0].query.includeSessionIds, [ME, MEMBER], "★ includeSessionIds 不含非当前子代理/非成员");
+		assert.deepEqual(out.hits.map((hit) => hit.sessionId).sort(), [ME, MEMBER].sort());
+		for (const forbidden of [SUB_MEMBER, "sess-legacy-subagent", SAME_CWD_OTHER]) {
+			assert.equal(JSON.stringify(out).includes(forbidden), false, `不得泄漏 ${forbidden}`);
+		}
+	}
+
+	// 扫描 + 旧索引回退:同判据
+	{
+		const records = [
+			sessionRecord(ME, { cwd: CWD }),
+			sessionRecord(MEMBER, { cwd: OTHER_CWD }),
+			sessionRecord(SUB_MEMBER, { cwd: OTHER_CWD, origin: "subagent" }),
+			sessionRecord("sess-legacy-subagent", { cwd: CWD, origin: "subagent" }),
+			sessionRecord(SAME_CWD_OTHER, { cwd: CWD })
+		];
+		const fake = fakeSessionQuery({
+			async searchSessions(request) { fake.calls.searchSessions.push(request); return { items: [] }; },
+			async listSessions() { fake.calls.listSessions += 1; return records; },
+			async filterEvents(sessionId) {
+				fake.calls.filterEvents.push({ sessionId });
+				return [{ sessionId, seq: 1, type: "user/message", time: 1, surface: "current", text: "证书 正文" }];
+			}
+		});
+		const out = await searchCorpus(fake.sq, { query: "证书", limit: 5 }, {
+			config: CONFIG, sessionId: scope.sessionId, cwd: scope.cwd, workspaceSessionIds: scope.workspaceSessionIds
+		});
+		assert.equal(out.mode, "scan");
+		assert.deepEqual(fake.calls.searchSessions[0].sessionFilters, [{ kind: "id", values: [ME, MEMBER] }]);
+		assert.deepEqual(fake.calls.filterEvents.map((call) => call.sessionId).sort(), [ME, MEMBER].sort());
+		assert.deepEqual(out.hits.map((hit) => hit.sessionId).sort(), [ME, MEMBER].sort());
+		assert.equal(out.candidates, 2);
+	}
+});
+
+test("★ 直接调用 buildSearchRequest/buildSessionSearchQuery/scopeText 传成员列表也会补当前会话", () => {
+	const req = buildSearchRequest({ query: "x" }, CONFIG, { sessionId: ME, cwd: CWD, sessionIds: [MEMBER] });
+	assert.deepEqual(req.sessionFilters, [{ kind: "id", values: [MEMBER, ME] }]);
+	const built = buildSessionSearchQuery({ query: "x" }, CONFIG, {
+		sessionId: ME, cwd: CWD, workspaceSessionIds: [MEMBER]
+	}, { enabled: true, indexedFields: ["prompt", "response"], maxLimit: 100 });
+	assert.equal(built.kind, "workspace");
+	assert.deepEqual(built.request.includeSessionIds, [MEMBER, ME]);
+	assert.deepEqual(built.request.scope, { kind: "global" });
+	assert.equal(scopeText({ sessionId: ME, cwd: CWD, workspaceSessionIds: [MEMBER] }),
+		`当前工作区 ${CWD}（0.4 工作区成员 2 个会话）`);
+});
+
+test("★ registry.resolveBySession 读取抛错 → resolveScope 安全回退 cwd,不变成员模式", () => {
+	const registry = {};
+	Object.defineProperty(registry, "resolveBySession", {
+		get() { throw new Error("property getter boom"); }
+	});
+	const scope = resolveScope(AGENT, registry);
+	assert.equal(scope.sessionId, ME);
+	assert.equal(scope.cwd, CWD);
+	assert.equal("workspaceSessionIds" in scope, false);
+	assert.equal(scopeText(scope, ME), `当前工作区 ${CWD}`);
+});

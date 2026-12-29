@@ -575,7 +575,7 @@ test("★ C2:索引 hydration 遇到 user/message 注入 doc 丢弃并回退扫�
 test("★ C2:真人文本(引用宿主标签/噪声词、user-question-reply 含特征词)不被注入过滤误杀", async () => {
 	const qreply = JSON.stringify({
 		kind: "answer_to_pending_question",
-		questions: [{ id: "q1", question: "Change approval policy and contextWindow? 证书" }],
+		questions: [{ id: "q1", question: "Change the DSH file policy and contextWindow? 证书" }],
 		answers: [{ id: "q1", answer: "yes 证书" }]
 	});
 	const humans = [
@@ -735,7 +735,7 @@ test("★ A2:cwd 未知单会话多命中:按会话内语义渲染排序与 hasM
 	assert.ok(body.includes("本会话内可返回多条匹配"));
 	assert.equal(body.includes("同一会话只保留一个代表命中"), false);
 	assert.ok(body.includes("本会话还有更多匹配事件未列出(已达返回条数上限,可能受 limit 或后端 maxLimit 限制)"));
-	assert.ok(body.includes("可提高 limit 或换更具体的关键词"));
+	assert.ok(body.includes("可换更具体的关键词,或在未达后端上限时提高 limit"));
 	assert.equal(body.includes("还有更多匹配会话未列出"), false, "★ 单会话路径不得写'更多匹配会话'");
 });
 
@@ -822,7 +822,10 @@ test("★ A6:当前子代理补回返回缺失 sessionId → 不补回该命中,
 	assert.equal(out.mode, "index");
 	assert.deepEqual(out.hits.map((hit) => [hit.sessionId, hit.seq]), [[OTHER, 9]], "★ 缺失 sessionId 的当前会话命中不得补回");
 	assert.equal(out.incomplete, true, "★ 缺失 sessionId 必须标 complete=false");
-	assert.ok(out.degraded.includes("索引尚未覆盖全部会话历史"));
+	assert.equal(out.indexWithinIncomplete, true, "★ 当前子代理补回缺口单独标记");
+	assert.equal(out.indexCrossIncomplete, false, "★ 跨会话查询本身完整");
+	assert.ok(out.degraded.includes("当前会话仍有未索引事件,结果可能不全"));
+	assert.equal(out.degraded.includes("索引尚未覆盖全部会话历史"), false, "★ 不得把当前会话缺口误报为整体历史未覆盖");
 });
 
 /* ------------------------------------------------------------------ *
@@ -1024,4 +1027,182 @@ test("★ A13:后端无视 fields 塞回 thinking 命中 → 本地拒绝(不请
 	assert.equal(calls.stream[0].query.fields.includes("thinking"), false, "★ 请求字段不含 thinking");
 	assert.equal(out.mode, "scan", "thinking 命中被拒绝后走扫描兜底,不返回该命中");
 	assert.equal(out.hits.length, 0);
+});
+
+/* ------------------------------------------------------------------ *
+ * 审计补充:workspace 缺 sessionId / within 缺口 / 丢弃原因 / stream-only / 单会话溢出
+ * ------------------------------------------------------------------ */
+
+test("★ A6(残余):workspace 命中缺/空 sessionId → 不采用,不得归到当前会话", async () => {
+	const { service } = fakeSessionSearch({
+		onSearch: () => ({
+			items: [
+				{ cwd: CWD, createdAt: 100, match: { field: "response", seq: 5, time: 1005, snippet: "片段", highlights: [] } },
+				{ sessionId: "", cwd: CWD, createdAt: 100, match: { field: "response", seq: 6, time: 1006, snippet: "片段", highlights: [] } },
+				sessionHit(OTHER, 9, { field: "response" })
+			],
+			hasMore: false,
+			complete: true
+		})
+	});
+	const { sq } = sqWithDocs([
+		doc(ME, 5, "证书 当前会话的内容(不得被缺 id 命中借用)", { type: "user/message" }),
+		doc(OTHER, 9, "证书 其它会话", { type: "assistant/message" })
+	]);
+	const out = await searchCorpus(sq, { query: "证书", limit: 5 }, { config: CONFIG, sessionId: ME, cwd: CWD, sessionSearch: service });
+	assert.equal(out.mode, "index");
+	assert.deepEqual(out.hits.map((hit) => [hit.sessionId, hit.seq]), [[OTHER, 9]], "★ 缺 id/空 id 的命中不得借用当前会话");
+	assert.equal(out.hits.some((hit) => hit.sessionId === ME), false);
+});
+
+test("★ A7:跨会话 complete=true + 当前子代理 within complete=false(且 cross progress=indexing) → 只报会话缺口", async () => {
+	const { service } = fakeSessionSearch({
+		onStream: () => streamFrames(
+			{ type: "matches", items: [sessionHit(OTHER, 9, { field: "response" })] },
+			{ type: "done", hasMore: false, complete: true, progress: { state: "indexing", counts: { indexed: 1, total: 10 } } }
+		),
+		onSearchSession: (query) => ({
+			sessionId: query.sessionId,
+			cwd: CWD,
+			items: [matchItem(7, { field: "prompt" })],
+			hasMore: false,
+			complete: false
+		})
+	});
+	const { sq } = sqWithDocs([
+		doc(ME, 7, "证书 当前子代理", { type: "user/message" }),
+		doc(OTHER, 9, "证书 其它会话", { type: "assistant/message" })
+	]);
+	const out = await searchCorpus(sq, { query: "证书", limit: 5 }, {
+		config: CONFIG, sessionId: ME, cwd: CWD, currentIsSubagent: true, sessionSearch: service
+	});
+	assert.equal(out.mode, "index");
+	assert.equal(out.indexWithinIncomplete, true);
+	assert.equal(out.indexCrossIncomplete, false, "★ 跨会话查询本身完整");
+	assert.equal(out.indexProgress, undefined, "★ 不得把 cross progress 复用到 only-within 缺口");
+	assert.equal(out.degraded, "当前会话仍有未索引事件,结果可能不全");
+	const body = renderHistoryBody({ ...out, query: "证书", sessionId: ME, scope: { sessionId: ME, cwd: CWD } });
+	assert.ok(body.includes("当前会话仍有未索引事件,结果可能不全"));
+	assert.equal(body.includes("索引仍在建立"), false, "★ 不得误报整体索引仍在建立");
+	assert.equal(body.includes("索引尚未覆盖全部会话历史"), false, "★ 不得误报整体历史未覆盖");
+});
+
+test("★ A7:跨会话与当前子代理都 incomplete → 两类缺口同时披露,不互相覆盖", async () => {
+	const { service } = fakeSessionSearch({
+		onStream: () => streamFrames(
+			{ type: "matches", items: [sessionHit(OTHER, 9, { field: "response" })] },
+			{ type: "done", hasMore: false, complete: false, progress: { state: "indexing", counts: { indexed: 3, total: 10 } } }
+		),
+		onSearchSession: (query) => ({
+			sessionId: query.sessionId,
+			cwd: CWD,
+			items: [matchItem(7, { field: "prompt" })],
+			hasMore: false,
+			complete: false
+		})
+	});
+	const { sq } = sqWithDocs([
+		doc(ME, 7, "证书 当前子代理", { type: "user/message" }),
+		doc(OTHER, 9, "证书 其它会话", { type: "assistant/message" })
+	]);
+	const out = await searchCorpus(sq, { query: "证书", limit: 5 }, {
+		config: CONFIG, sessionId: ME, cwd: CWD, currentIsSubagent: true, sessionSearch: service
+	});
+	assert.equal(out.indexWithinIncomplete, true);
+	assert.equal(out.indexCrossIncomplete, true);
+	assert.ok(out.degraded.includes("索引仍在建立(已索引 3/10)"));
+	assert.ok(out.degraded.includes("当前会话仍有未索引事件"));
+	assert.equal(out.hits.length, 2);
+});
+
+test("★ 丢弃原因:宿主注入 / 自有回顾 / 无法核对分别披露,不再一律说无法取得完整事件", async () => {
+	const cases = [
+		{
+			label: "宿主注入",
+			docs: [doc(ME, 30, CHECKPOINT_0_4, { type: "user/message" }), doc(OTHER, 31, "证书 有效助手正文")],
+			expect: "宿主注入",
+			not: "无法安全取得完整事件"
+		},
+		{
+			label: "无法核对",
+			docs: [doc(OTHER, 31, "证书 有效助手正文")],
+			expect: "无法安全取得完整事件",
+			not: "宿主注入"
+		},
+		{
+			label: "自有回顾",
+			docs: [doc(ME, 30, OLD_RECALL_BLOCK, { type: "user/message" }), doc(OTHER, 31, "证书 有效助手正文")],
+			expect: "自有回顾",
+			not: "无法安全取得完整事件"
+		}
+	];
+	for (const { label, docs, expect, not } of cases) {
+		const { service } = fakeSessionSearch({
+			onStream: () => streamFrames(
+				{ type: "matches", items: [sessionHit(ME, 30, { field: "prompt" }), sessionHit(OTHER, 31, { field: "response" })] },
+				{ type: "done", hasMore: false, complete: true }
+			)
+		});
+		const { sq } = sqWithDocs(docs);
+		const out = await searchCorpus(sq, { query: "证书", limit: 5 }, { config: CONFIG, sessionId: ME, cwd: CWD, sessionSearch: service });
+		assert.equal(out.mode, "index", label);
+		assert.deepEqual(out.hits.map((hit) => [hit.sessionId, hit.seq]), [[OTHER, 31]], label);
+		assert.ok(out.degraded.includes(expect), `${label}: ${out.degraded}`);
+		assert.equal(out.degraded.includes(not), false, `${label}: ${out.degraded}`);
+	}
+});
+
+test("★ A7:仅提供 stream() 的 provider 也可用(不强制要求 search 方法)", async () => {
+	const { service, calls } = fakeSessionSearch({
+		onStream: () => streamFrames(
+			{ type: "matches", items: [sessionHit(ME, 5, { field: "response" })] },
+			{ type: "done", hasMore: false, complete: true }
+		)
+	});
+	delete service.search;
+	const { sq } = sqWithDocs([doc(ME, 5, "证书 历史")]);
+	const out = await searchCorpus(sq, { query: "证书", limit: 5 }, { config: CONFIG, sessionId: ME, cwd: CWD, sessionSearch: service });
+	assert.equal(calls.stream.length, 1);
+	assert.equal(out.mode, "index");
+	assert.equal(out.backend, "session-search");
+	assert.equal(out.hits.length, 1);
+});
+
+test("★ A7:stream 抛普通错误(非中止) → 回退旧索引/扫描,不伪装中止", async () => {
+	const { service } = fakeSessionSearch({
+		onSearch() { throw new Error("有 stream 时不得先调 search"); },
+		onStream: () => (async function* () {
+			throw Object.assign(new Error("stream boom"), { code: "SESSION_SEARCH_INDEX_FAILED" });
+		})()
+	});
+	const legacy = legacySq([legacyHit(ME, 5)], [doc(ME, 5, "证书 历史")]);
+	const out = await searchCorpus(legacy.sq, { query: "证书", limit: 5 }, {
+		config: CONFIG, sessionId: ME, cwd: CWD, sessionSearch: service
+	});
+	assert.equal(out.mode, "index");
+	assert.equal(out.backend, "session-query");
+	assert.deepEqual(out.hits.map((hit) => hit.seq), [5]);
+	assert.notEqual(out.mode, "aborted");
+});
+
+test("★ A1(单会话):searchSession 返回条数超过 limit 且 hasMore:false → indexHasMore=true", async () => {
+	const { service } = fakeSessionSearch({
+		onSearchSession: (query) => ({
+			sessionId: query.sessionId,
+			items: [matchItem(3, { field: "prompt" }), matchItem(4, { field: "response" })],
+			hasMore: false,
+			complete: true
+		})
+	});
+	const { sq } = sqWithDocs([
+		doc(ME, 3, "证书 命中一", { type: "user/message" }),
+		doc(ME, 4, "证书 命中二", { type: "assistant/message" })
+	]);
+	const out = await searchCorpus(sq, { query: "证书", limit: 1 }, { config: CONFIG, sessionId: ME, sessionSearch: service });
+	assert.equal(out.mode, "index");
+	assert.equal(out.indexScope, "session");
+	assert.equal(out.hits.length, 1);
+	assert.equal(out.indexHasMore, true, "★ 单会话路径溢出也必须标 hasMore");
+	const body = renderHistoryBody({ ...out, query: "证书", sessionId: ME, scope: { sessionId: ME } });
+	assert.ok(body.includes("本会话还有更多匹配事件未列出"));
 });

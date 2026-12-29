@@ -119,6 +119,9 @@ test("插件元信息:name / inject / 工具描述 ≤500 字符,且★写明范
 	// ★★ 范围是安全边界:描述必须让模型知道"只能读当前工作区"
 	assert.ok(HISTORY_DESCRIPTION.includes("当前工作区"), "★ 描述必须说明检索范围是当前工作区");
 	assert.ok(HISTORY_DESCRIPTION.includes("只读当前会话"), "★ 收窄分支(拿不到 cwd)必须明写为不可放宽");
+	assert.ok(HISTORY_DESCRIPTION.includes("按工作区成员"), "★ 0.4 范围 = 工作区成员");
+	assert.ok(HISTORY_DESCRIPTION.includes("未归属时按创建目录"), "★ registry 不可用/未归属时回退创建目录");
+	assert.ok(HISTORY_DESCRIPTION.includes("拿不到时收窄"), "★ 拿不到目录与成员时收窄当前会话");
 	assert.equal(HISTORY_DESCRIPTION.includes("所有工作目录"), false, "★ 不是跨会话/跨目录检索");
 	assert.equal(HISTORY_DESCRIPTION.includes("本工作区"), false, "★ 不得出现'本工作区'字样");
 	// 0.4 索引路径:跨会话每会话一个代表命中;cwd 未知降级单会话可多条 —— 必须说清差别。
@@ -129,6 +132,11 @@ test("插件元信息:name / inject / 工具描述 ≤500 字符,且★写明范
 	// expand 描述同样要说清 sessionId 的语义(可省略=当前会话;给了必须相等)
 	assert.ok(EXPAND_DESCRIPTION.includes("当前会话"));
 	assert.ok(EXPAND_DESCRIPTION.includes("省略"));
+	assert.ok(EXPAND_DESCRIPTION.includes("当前工作区"), "★ 展开范围仍是当前工作区");
+	assert.ok(EXPAND_DESCRIPTION.includes("按工作区成员"), "★ 0.4 按工作区成员");
+	assert.ok(EXPAND_DESCRIPTION.includes("未归属时按创建目录"), "★ 回退按创建目录");
+	assert.ok(EXPAND_DESCRIPTION.includes("同工作区子代理"), "★ 保留同工作区子代理例外");
+	assert.equal(EXPAND_DESCRIPTION.includes("本工作区"), false, "★ 不得出现'本工作区'字样");
 });
 
 test("★ 注册了 2 个工具 + 1 个命令 + 1 个 pre-step 监听器,且都挂在 ctx.effect 上", () => {

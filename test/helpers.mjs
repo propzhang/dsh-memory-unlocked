@@ -46,9 +46,10 @@ export function noSourceMessage(text, extra = {}) {
 }
 
 /** 造一个会话记录(官方 SessionRecord 形状)。 */
-export function sessionRecord(id, { cwd = "C:\\work", createdAt = 1, origin } = {}) {
+export function sessionRecord(id, { cwd = "C:\\work", createdAt = 1, origin, parentSession } = {}) {
 	const header = { id, cwd, createdAt, isSeeded: false };
 	if (origin) header.origin = origin;
+	if (typeof parentSession === "string") header.parentSession = parentSession;
 	return { header, live: false, persisted: true };
 }
 
@@ -116,8 +117,10 @@ export function fakeSessionQuery(overrides = {}) {
  * ★ `cwd` 参数不由插件读取:检索范围只来自 agent(见 `resolveSessionId`),
  *   `ctx.cwd` 在生产宿主的 ctx 上也不存在(cwd 是 `SessionHeader` 的字段)。
  *   保留参数只是免得改一堆只传不改的调用点。
+ * ★ `workspaceRegistry` 是 DSH 0.4 的可选服务(默认 undefined ⇒ 旧测试走 cwd 回退);
+ *   需要测成员范围时传入带 `resolveBySession(sessionId)` 的假 registry。
  */
-export function fakeCtx({ sessionQuery, sessionSearch, cwd } = {}) {
+export function fakeCtx({ sessionQuery, sessionSearch, workspaceRegistry, cwd } = {}) {
 	const tools = new Map();
 	const commands = [];
 	const listeners = new Map();
@@ -143,6 +146,7 @@ export function fakeCtx({ sessionQuery, sessionSearch, cwd } = {}) {
 			if (name === "commands") return commandsService;
 			if (name === "sessionQuery") return sessionQuery;
 			if (name === "sessionSearch") return sessionSearch;
+			if (name === "workspaceRegistry") return workspaceRegistry;
 			return undefined;
 		},
 		on(event, handler) {

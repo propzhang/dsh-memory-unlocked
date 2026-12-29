@@ -119,6 +119,7 @@ const INJECTED_CASES = [
 	["旧前缀 Elapsed since", "Elapsed since the preceding model-visible message: unavailable."],
 	["旧前缀 DSH file policy", "Current DSH file policy: workspace-write."],
 	["旧前缀 checkpoint", "This is an automatically generated checkpoint condensing an earlier span of the conversation."],
+	["0.4 checkpoint + recent-messages", "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Do not acknowledge this checkpoint: respond to the messages that follow it, or, when none follow, continue the task from the next steps in <compacted-summary>.\n\n<compacted-summary>\n摘要\n</compacted-summary>\n\n<recent-messages>\n[User] 证书 刚刚说过的内容\n</recent-messages>"],
 	["旧前缀 system-reminder", "<system-reminder>\nThe following information describes your current session. It replaces earlier versions of this context.\n</system-reminder>"],
 	["旧前缀 system-reminder 空提醒", "<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>"],
 	["旧前缀 following information", "The following information describes your current session: Current working directory: C:\\work."],
@@ -163,6 +164,7 @@ const HUMAN_CASES = [
 	["真话 继续", "继续"],
 	["真话 安装", "安装"],
 	["讨论骨架噪声", "这是一段讨论骨架噪声的话:里面同时出现 subagent 的任务书、checkpoint 摘要、compaction 说明,还有一堆 tool call 噪声"],
+	["讨论 recent-messages 引用", "我在笔记里讨论 <recent-messages> 引用和 compaction 检查点: 证书要保留"],
 	["粘贴终端输出", "Windows PowerShell\nCopyright (C) Microsoft Corporation"],
 	["粘贴告警回显", "示例节点异常 ⚠️ (1 项) • 状态文件不存在"]
 ];

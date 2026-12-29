@@ -121,7 +121,11 @@ test("插件元信息:name / inject / 工具描述 ≤500 字符,且★写明范
 	assert.ok(HISTORY_DESCRIPTION.includes("只读当前会话"), "★ 收窄分支(拿不到 cwd)必须明写为不可放宽");
 	assert.equal(HISTORY_DESCRIPTION.includes("所有工作目录"), false, "★ 不是跨会话/跨目录检索");
 	assert.equal(HISTORY_DESCRIPTION.includes("本工作区"), false, "★ 不得出现'本工作区'字样");
-	assert.equal(HISTORY_DESCRIPTION.includes("跨会话"), false, "★ 不得出现'跨会话'字样");
+	// 0.4 索引路径:跨会话每会话一个代表命中;cwd 未知降级单会话可多条 —— 必须说清差别。
+	assert.ok(HISTORY_DESCRIPTION.includes("跨会话每个会话取一个代表命中"), "★ 跨会话索引语义要写清");
+	assert.ok(HISTORY_DESCRIPTION.includes("cwd 未知降级为单会话可返回多条"), "★ 单会话降级可多条也要写清");
+	assert.ok(HISTORY_DESCRIPTION.includes("索引只覆盖已索引字段/来源"), "★ 索引覆盖差异要披露");
+	assert.ok(HISTORY_DESCRIPTION.includes("未命中可换词或重试"), "★ 未命中不等于历史没有");
 	// expand 描述同样要说清 sessionId 的语义(可省略=当前会话;给了必须相等)
 	assert.ok(EXPAND_DESCRIPTION.includes("当前会话"));
 	assert.ok(EXPAND_DESCRIPTION.includes("省略"));
